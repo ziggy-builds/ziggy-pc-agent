@@ -18,7 +18,7 @@ import tkinter as tk
 from tkinter import messagebox
 
 from .agent import (Brain, Memory, Reply, data_dir, find_blender,
-                    ollama_alive, ollama_llm)
+                    find_git, ollama_alive, ollama_llm, ollama_models)
 
 ROOT = Path(__file__).resolve().parent.parent
 ASSETS = ROOT / "assets"
@@ -133,13 +133,15 @@ class ZiggyWindow:
 
     def _brain_status(self) -> None:
         alive = ollama_alive(self.cfg["ollama_endpoint"])
+        models = ollama_models(self.cfg["ollama_endpoint"]) if alive else []
         blender = find_blender() or "not installed yet"
+        git = find_git() or "not installed yet"
         self._say("Ziggy",
                   f"Offline tools: on. Ollama: "
-                  f"{'connected (' + self.cfg['ollama_model'] + ')' if alive else 'not running — say “install ollama” for full local chat'}. "
-                  f"Blender: {blender}. Voice: "
+                  f"{'running, models: ' + (', '.join(models) or 'NONE — run: ollama pull ' + self.cfg['ollama_model']) if alive else 'not running'}. "
+                  f"Blender: {blender}. Git: {git}. Voice: "
                   f"{'on' if self.cfg['voice'] else 'off'}.",
-                  mood="think")
+                  mood="happy" if models and blender != "not installed yet" else "think")
 
     def _toggle_voice(self) -> None:
         self.cfg["voice"] = not self.cfg["voice"]

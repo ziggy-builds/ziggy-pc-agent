@@ -95,6 +95,33 @@ def find_blender() -> str | None:
     return None
 
 
+def find_git() -> str | None:
+    found = shutil.which("git")
+    if found:
+        return found
+    for cand in (Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
+                 / "Git" / "cmd" / "git.exe",
+                 Path.home() / "AppData/Local/Programs/Git/cmd/git.exe"):
+        if cand.exists():
+            return str(cand)
+    return None
+
+
+def find_github_desktop() -> str | None:
+    cand = (Path.home() / "AppData/Local/GitHubDesktop/GitHubDesktop.exe")
+    return str(cand) if cand.exists() else None
+
+
+def ollama_models(endpoint: str = "http://localhost:11434") -> list[str]:
+    try:
+        with urllib.request.urlopen(endpoint.rstrip("/") + "/api/tags",
+                                    timeout=3) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        return [m.get("name", "?") for m in data.get("models", [])]
+    except Exception:
+        return []
+
+
 BLENDER_TEMPLATES = {
     "tree": ("a low-poly tree",
              "bpy.ops.mesh.primitive_cylinder_add(radius=0.18, depth=1.6, location=(0,0,0.8))\n"
@@ -223,7 +250,7 @@ class Brain:
                 "• “remember that …” / “what do you remember”\n"
                 "• “github search godot ai”\n"
                 "• “make a blender dino” (tree / rock / house / character too)\n"
-                "• “blender status”, “install ollama”, “system info”, “time”\n"
+                "• “blender status”, “git status”, “ollama status”, “time”\n"
                 "Install Ollama and I can also just chat and think locally.",
                 mood="happy")
 
@@ -319,6 +346,26 @@ class Brain:
                          mood="happy",
                          action={"kind": "open_path", "target": str(path.parent),
                                  "label": "blender_scripts folder"})
+
+        if t in ("git status", "github status", "is git installed"):
+            git, desk = find_git(), find_github_desktop()
+            bits = [f"Git: {git or 'not installed yet (installer in Downloads)'}",
+                    f"GitHub Desktop: {desk or 'not found'}"]
+            return Reply("\n".join(bits), mood="happy" if git else "think")
+
+        if t in ("ollama status", "brain status", "is ollama running"):
+            if not ollama_alive():
+                return Reply("Ollama isn't responding on localhost:11434. "
+                             "Open the Ollama app, then ask again.",
+                             mood="think")
+            models = ollama_models()
+            if models:
+                return Reply("Ollama is running with model(s): "
+                             + ", ".join(models) + ". Chat is local.",
+                             mood="happy")
+            return Reply("Ollama is installed/running but no model is "
+                         "downloaded yet. Run: ollama pull llama3.2",
+                         mood="think")
 
         m = re.match(r"install (blender|git|ollama|python)", t)
         if m:
