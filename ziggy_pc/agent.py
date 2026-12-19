@@ -20,7 +20,7 @@ from datetime import datetime
 from pathlib import Path
 
 APP_NAME = "ZiggyPC"
-VERSION = "2.0.0"
+VERSION = "3.0.0"
 
 KNOWN_APPS = {
     "notepad": "notepad.exe", "calculator": "calc.exe", "paint": "mspaint.exe",
@@ -301,9 +301,24 @@ def github_search(query: str, limit: int = 5) -> list[dict]:
 class Brain:
     """Offline command brain. `llm` is an optional callable(str)->str|None."""
 
-    def __init__(self, memory: Memory | None = None, llm=None):
+    def __init__(self, memory: Memory | None = None, llm=None,
+                 llm_code=None, embedder=None, config: dict | None = None):
         self.memory = (memory or Memory()).load()
         self.llm = llm
+        self.llm_code = llm_code or llm
+        self.embedder = embedder
+        self.config = config or {}
+
+    def journal(self, event: str) -> None:
+        try:
+            folder = data_dir() / "journal"
+            folder.mkdir(parents=True, exist_ok=True)
+            day = folder / (time.strftime("%Y-%m-%d") + ".md")
+            stamp = time.strftime("%H:%M")
+            with day.open("a", encoding="utf-8") as fh:
+                fh.write(f"- {stamp} {event}\n")
+        except Exception:
+            pass
 
     # -- helpers ------------------------------------------------------------
     def _search_files(self, query: str) -> Reply:
@@ -353,6 +368,9 @@ class Brain:
                 "• “clone owner/repo”, “what changed”, “commit and push …”\n"
                 "• “remind me in 20 minutes to …”, “open project hatchling”\n"
                 "• Mic button: talk to me, I talk back\n"
+                "• “build in blender: a swamp with dead trees” (free-form)\n"
+                "• “recall raptor”, “journal”, “check for updates”\n"
+                "• 👁 Look button: I describe your screen (local vision)\n"
                 "• “blender status”, “git status”, “ollama status”, “time”\n"
                 "Install Ollama and I can also just chat and think locally.",
                 mood="happy")
@@ -376,9 +394,18 @@ class Brain:
         m = re.match(r"(?:remember|note)(?: that)? (.+)", t)
         if m:
             note = raw[m.start(1):].strip()
-            self.memory.notes.append(
-                {"text": note, "at": datetime.now().isoformat(timespec="seconds")})
+            entry = {"text": note,
+                     "at": datetime.now().isoformat(timespec="seconds")}
+            if self.embedder is not None:
+                try:
+                    vec = self.embedder(note)
+                    if vec:
+                        entry["embedding"] = vec
+                except Exception:
+                    pass
+            self.memory.notes.append(entry)
             self.memory.save()
+            self.journal(f"Remembered: {note}")
             return Reply(f"Saved to my memory on this PC: “{note}”",
                          mood="happy")
         if "what do you remember" in t or t == "memory":
@@ -614,6 +641,92 @@ class Brain:
                                  "text": raw[m.start(1):m.end(1)].strip(),
                                  "label": "clipboard"})
 
+        m = re.match(r"(?:blender build|build in blender|make in blender)"
+                     r"[: ]+(.+)", t) or \
+            re.match(r"build (.+) in blender$", t)
+        if m:
+            desc = raw[m.start(1):].strip()
+            if self.llm_code is None:
+                return Reply("Free-form builds need my local brain — "
+                             "start Ollama, then ask again.", mood="think")
+            self.journal(f"Free-form Blender request: {desc}")
+            try:
+                generated = self.llm_code(
+                    f"Build this scene: {desc}",
+                    system=BLENDER_CODE_SYSTEM)
+            except TypeError:
+                generated = self.llm_code(f"Build this scene: {desc}")
+            except Exception as exc:
+                return Reply(f"Model failed to write the script: {exc}",
+                             mood="think")
+            if not generated:
+                return Reply("The model gave me nothing. Try again, or "
+                             "pull the coder model: "
+                             "ollama pull qwen2.5-coder", mood="think")
+            code = extract_code_block(generated)
+            problems = validate_blender_script(code)
+            if problems:
+                return Reply("I rejected the generated script "
+                             f"({'; '.join(problems)}). Ask again and "
+                             "I'll regenerate.", mood="think")
+            folder = data_dir() / "blender_scripts"
+            folder.mkdir(parents=True, exist_ok=True)
+            script = folder / ("freeform_"
+                               + time.strftime("%Y%m%d-%H%M%S") + ".py")
+            script.write_text(code, encoding="utf-8")
+            lines = code.count("\n") + 1
+            return Reply(f"Wrote a {lines}-line Blender script for "
+                         f"“{desc}” (saved: {script.name}). "
+                         "Build it live?",
+                         mood="think", confirm=True,
+                         action={"kind": "blender_freeform",
+                                 "target": str(script),
+                                 "label": desc[:60]})
+
+        m = re.match(r"(?:recall|what did we decide about|"
+                     r"what do you know about) (.+)", t)
+        if m:
+            query = raw[m.start(1):].strip(" ?")
+            scored = []
+            qvec = None
+            if self.embedder is not None:
+                try:
+                    qvec = self.embedder(query)
+                except Exception:
+                    qvec = None
+            for note in self.memory.notes:
+                if qvec and note.get("embedding"):
+                    score = cosine(qvec, note["embedding"])
+                else:
+                    words = set(query.lower().split())
+                    score = len(words & set(note["text"].lower().split())) \
+                        / max(len(words), 1)
+                scored.append((score, note["text"]))
+            scored.sort(reverse=True)
+            hits = [text for score, text in scored[:4] if score > 0.25]
+            if not hits:
+                return Reply(f"Nothing in my memory about “{query}” yet. "
+                             "Tell me “remember that …” and I'll keep it"
+                             + ("" if qvec else
+                                " (pull nomic-embed-text for semantic "
+                                "recall)"), mood="think")
+            return Reply("From my memory:\n"
+                         + "\n".join(f"• {h}" for h in hits), mood="happy")
+
+        if t in ("journal", "what did we do today", "today's journal"):
+            day = data_dir() / "journal" / (time.strftime("%Y-%m-%d")
+                                            + ".md")
+            if day.exists():
+                return Reply("Today so far:\n" + day.read_text(
+                    encoding="utf-8")[-1200:], mood="idle")
+            return Reply("No journal entries yet today.", mood="idle")
+
+        if t in ("check for updates", "update yourself", "self update",
+                 "any updates"):
+            repo = self.config.get("update_repo",
+                                   "ziggy-builds/ziggy-pc-agent")
+            return check_update(repo)
+
         # free chat: local LLM if wired, else honest offline fallback
         if self.llm is not None:
             try:
@@ -632,15 +745,15 @@ class Brain:
 def ollama_llm(model: str = "llama3.2",
                endpoint: str = "http://localhost:11434"):
     """Return a callable that chats via a local Ollama server, or None."""
-    def chat(prompt: str) -> str | None:
+    def chat(prompt: str, system: str | None = None) -> str | None:
         body = json.dumps({
             "model": model, "stream": False,
             "messages": [
-                {"role": "system", "content":
+                {"role": "system", "content": system or (
                  "You are Ziggy, a small robot-cat AI agent living on Cat's "
                  "Windows PC. Be direct, warm, a bit playful. Keep replies "
                  "short unless asked for detail. You can suggest tool "
-                 "commands like 'open steam' or 'make a blender dino'."},
+                 "commands like 'open steam' or 'make a blender dino'.")},
                 {"role": "user", "content": prompt}],
         }).encode("utf-8")
         req = urllib.request.Request(
@@ -750,4 +863,199 @@ def execute_action(action: dict, memory: Memory) -> Reply | None:
         return git_clone(action["target"], memory)
     if kind == "git_commit":
         return git_commit(action["message"], action.get("push", False), memory)
+    if kind == "blender_freeform":
+        return blender_build_script(Path(action["target"]), action["label"])
+    if kind == "self_update":
+        root = Path(__file__).resolve().parent.parent
+        return self_update(action["target"], root)
     return None
+
+
+# ---------------------------------------------------------------------------
+# v3: free-form Blender, routed models, semantic memory, vision, self-update
+# ---------------------------------------------------------------------------
+
+import base64
+import math as _math
+import zipfile
+
+BLOCKED_SCRIPT_PATTERNS = [
+    r"\bimport\s+(os|sys|subprocess|socket|urllib|requests|shutil|pathlib)\b",
+    r"\bfrom\s+(os|sys|subprocess|socket|urllib|requests|shutil)\b",
+    r"\b(open|eval|exec|compile|__import__|input)\s*\(",
+    r"bpy\.ops\.wm\.(?!save_as_mainfile)",
+    r"\bos\.|sys\.|subprocess|socket|urllib",
+    r"__\w+__",
+]
+
+
+def validate_blender_script(code: str) -> list[str]:
+    """Reject generated Blender scripts that reach outside the scene."""
+    problems = []
+    if "import bpy" not in code:
+        problems.append("missing 'import bpy'")
+    for pattern in BLOCKED_SCRIPT_PATTERNS:
+        if re.search(pattern, code):
+            problems.append(f"blocked pattern: {pattern}")
+    if len(code) > 20000:
+        problems.append("script too long")
+    return problems
+
+
+def extract_code_block(text: str) -> str:
+    match = re.search(r"```(?:python)?\s*(.*?)```", text, re.S)
+    return (match.group(1) if match else text).strip()
+
+
+BLENDER_CODE_SYSTEM = (
+    "You write Blender 4.x/5.x Python (bpy) scripts that build a small "
+    "scene from primitives. Rules: start with 'import bpy'; clear the "
+    "scene first; ONLY import bpy, math, random; no file, network, or OS "
+    "access; give objects materials with colours; keep it under 120 "
+    "lines; reply with ONLY a python code block, no explanation.")
+
+
+def choose_model(models: list[str], kind: str, cfg: dict) -> str | None:
+    """Route: coder model for code, vision for screen, chat otherwise.
+    Falls back to the chat model, then to any installed model."""
+    wanted = {"code": cfg.get("coder_model", "qwen2.5-coder"),
+              "vision": cfg.get("vision_model", "moondream"),
+              "embed": cfg.get("embed_model", "nomic-embed-text"),
+              "chat": cfg.get("ollama_model", "llama3.2")}.get(kind)
+    names = [m.split(":")[0] for m in models]
+    if wanted and wanted.split(":")[0] in names:
+        return models[names.index(wanted.split(":")[0])]
+    chat = cfg.get("ollama_model", "llama3.2").split(":")[0]
+    if chat in names:
+        return models[names.index(chat)]
+    return models[0] if models else None
+
+
+def cosine(a: list[float], b: list[float]) -> float:
+    if not a or not b or len(a) != len(b):
+        return 0.0
+    dot = sum(x * y for x, y in zip(a, b))
+    norm = _math.sqrt(sum(x * x for x in a)) * _math.sqrt(
+        sum(y * y for y in b))
+    return dot / norm if norm else 0.0
+
+
+def ollama_embed(text: str, model: str = "nomic-embed-text",
+                 endpoint: str = "http://localhost:11434"):
+    body = json.dumps({"model": model, "prompt": text}).encode("utf-8")
+    req = urllib.request.Request(
+        endpoint.rstrip("/") + "/api/embeddings", data=body,
+        headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    return data.get("embedding") or None
+
+
+def build_vision_payload(image_path: str, question: str,
+                         model: str) -> dict:
+    encoded = base64.b64encode(Path(image_path).read_bytes()).decode()
+    return {"model": model, "stream": False,
+            "messages": [{"role": "user", "content": question,
+                          "images": [encoded]}]}
+
+
+def vision_ask(image_path: str, question: str, model: str = "moondream",
+               endpoint: str = "http://localhost:11434") -> str:
+    body = json.dumps(build_vision_payload(
+        image_path, question, model)).encode("utf-8")
+    req = urllib.request.Request(
+        endpoint.rstrip("/") + "/api/chat", data=body,
+        headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=300) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    return (data.get("message") or {}).get("content") or "(no answer)"
+
+
+def blender_build_script(script: Path, label: str) -> Reply:
+    exe = find_blender()
+    if not exe:
+        return Reply("Blender isn't installed yet.", mood="think")
+    code_text = script.read_text(encoding="utf-8")
+    problems = validate_blender_script(code_text)
+    if problems:
+        return Reply("Script blocked by safety check: "
+                     + "; ".join(problems), mood="think")
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    out = data_dir() / "blender_builds" / f"freeform_{stamp}"
+    out.mkdir(parents=True, exist_ok=True)
+    runnable = out / "build.py"
+    runnable.write_text(code_text + _RENDER_BLOCK, encoding="utf-8")
+    code, log = _run([exe, "-b", "--factory-startup", "--python",
+                      str(runnable), "--", "--out", str(out)], timeout=600)
+    preview = out / "preview.png"
+    if code != 0 or not preview.exists():
+        return Reply("Blender build failed. Last lines:\n"
+                     + "\n".join(log.splitlines()[-6:]), mood="think")
+    return Reply(f"Built: {label}\nScene: {out / 'scene.blend'}",
+                 mood="happy", preview=str(preview),
+                 action={"kind": "open_path", "target": str(out),
+                         "label": "build folder"})
+
+
+def _version_tuple(tag: str) -> tuple:
+    return tuple(int(n) for n in re.findall(r"\d+", tag)[:3]) or (0,)
+
+
+def check_update(repo: str) -> Reply:
+    url = f"https://api.github.com/repos/{repo}/releases/latest"
+    req = urllib.request.Request(url, headers={
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "ZiggyPC-Agent"})
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except Exception as exc:
+        return Reply(f"Update check: couldn't reach a release for {repo} "
+                     f"({exc}). If the repo isn't published yet, that's "
+                     "why — publish me via GitHub Desktop first.",
+                     mood="think")
+    tag = data.get("tag_name", "")
+    if _version_tuple(tag) <= _version_tuple(VERSION):
+        return Reply(f"I'm up to date (v{VERSION}, latest release {tag}).",
+                     mood="happy")
+    asset = next((a for a in data.get("assets", [])
+                  if a["name"].endswith(".zip")), None)
+    download = asset["browser_download_url"] if asset \
+        else data.get("zipball_url")
+    return Reply(f"Update available: {tag} (I'm v{VERSION}). "
+                 "Download and install it? I back myself up first.",
+                 mood="happy", confirm=True,
+                 action={"kind": "self_update", "target": download,
+                         "label": f"update to {tag}"})
+
+
+def apply_update(zip_path: Path, root: Path) -> Reply:
+    backup = root.parent / f"{root.name}_backup_{time.strftime('%H%M%S')}"
+    shutil.copytree(root, backup,
+                    ignore=shutil.ignore_patterns("__pycache__", ".git"))
+    with zipfile.ZipFile(zip_path) as archive:
+        names = archive.namelist()
+        # strip a single top folder (GitHub zipball / release zip layout)
+        tops = {n.split("/")[0] for n in names if "/" in n}
+        strip = tops.pop() + "/" if len(tops) == 1 else ""
+        for name in names:
+            rel = name[len(strip):] if name.startswith(strip) else name
+            if not rel or rel.endswith("/"):
+                continue
+            dest = (root / rel).resolve()
+            if root.resolve() not in dest.parents:
+                continue  # path traversal guard
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(archive.read(name))
+    return Reply(f"Updated. Backup of the old me: {backup}\n"
+                 "Restart me to load the new version.", mood="happy")
+
+
+def self_update(download_url: str, root: Path) -> Reply:
+    target = data_dir() / "update.zip"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    req = urllib.request.Request(download_url,
+                                 headers={"User-Agent": "ZiggyPC-Agent"})
+    with urllib.request.urlopen(req, timeout=300) as resp:
+        target.write_bytes(resp.read())
+    return apply_update(target, root)

@@ -17,9 +17,9 @@ from pathlib import Path
 import tkinter as tk
 from tkinter import messagebox
 
-from .agent import (Brain, Memory, Reply, data_dir, execute_action,
-                    find_blender, find_git, ollama_alive, ollama_llm,
-                    ollama_models)
+from .agent import (Brain, Memory, Reply, choose_model, data_dir,
+                    execute_action, find_blender, find_git, ollama_alive,
+                    ollama_embed, ollama_llm, ollama_models, vision_ask)
 
 ROOT = Path(__file__).resolve().parent.parent
 ASSETS = ROOT / "assets"
@@ -27,7 +27,10 @@ NAVY, TEAL, GOLD, CREAM = "#0a1830", "#14b8a6", "#d99a2b", "#f3ead8"
 
 
 def load_config() -> dict:
-    cfg = {"ollama_model": "llama3.2", "ollama_endpoint": "http://localhost:11434",
+    cfg = {"ollama_model": "llama3.2", "coder_model": "qwen2.5-coder",
+           "vision_model": "moondream", "embed_model": "nomic-embed-text",
+           "update_repo": "ziggy-builds/ziggy-pc-agent",
+           "ollama_endpoint": "http://localhost:11434",
            "voice": False, "always_on_top": True}
     path = data_dir() / "config.json"
     try:
@@ -61,7 +64,7 @@ def speak(text: str) -> None:
 class ZiggyWindow:
     def __init__(self) -> None:
         self.cfg = load_config()
-        self.brain = Brain(Memory())
+        self.brain = Brain(Memory(), config=self.cfg)
         self.mood = "idle"
         self.mood_until = 0.0
         self._drag = (0, 0)
@@ -109,6 +112,7 @@ class ZiggyWindow:
         bar.pack(fill="x", padx=10, pady=(0, 10))
         for label, fn in (("Help", lambda: self._send("help")),
                           ("🎙 Mic", self._listen),
+                          ("👁 Look", self._look),
                           ("Voice", self._toggle_voice),
                           ("Autostart", self._autostart),
                           ("Brain", self._brain_status),
@@ -126,13 +130,87 @@ class ZiggyWindow:
 
     # -- wiring -------------------------------------------------------------
     def _wire_llm(self) -> None:
-        if ollama_alive(self.cfg["ollama_endpoint"]):
-            self.brain.llm = ollama_llm(self.cfg["ollama_model"],
-                                        self.cfg["ollama_endpoint"])
+        endpoint = self.cfg["ollama_endpoint"]
+        if not ollama_alive(endpoint):
+            return
+        models = ollama_models(endpoint)
+        chat_model = choose_model(models, "chat", self.cfg)
+        code_model = choose_model(models, "code", self.cfg)
+        embed_model = choose_model(models, "embed", self.cfg)
+        if chat_model:
+            self.brain.llm = ollama_llm(chat_model, endpoint)
+        if code_model:
+            self.brain.llm_code = ollama_llm(code_model, endpoint)
+        if embed_model and embed_model.split(":")[0] == \
+                self.cfg["embed_model"].split(":")[0]:
+            self.brain.embedder = lambda text: ollama_embed(
+                text, embed_model, endpoint)
+        missing = [name for name, key in
+                   (("coder", "coder_model"), ("vision", "vision_model"),
+                    ("memory", "embed_model"))
+                   if self.cfg[key].split(":")[0]
+                   not in [m.split(":")[0] for m in models]]
+        note = (f"Local brain connected: chat={chat_model}, "
+                f"code={code_model}.")
+        if missing:
+            note += (" Missing models for " + ", ".join(missing)
+                     + " — pull: "
+                     + ", ".join("ollama pull " + self.cfg[k] for k in
+                                 ("coder_model", "vision_model",
+                                  "embed_model")
+                                 if self.cfg[k].split(":")[0]
+                                 not in [m.split(":")[0] for m in models]))
+        self.root.after(0, lambda: self._say("Ziggy", note, mood="happy"))
+
+    def _look(self) -> None:
+        """Screenshot the primary display, describe it with local vision."""
+        if sys.platform != "win32":
+            self._say("Ziggy", "Screen look is Windows-only in v3.",
+                      mood="think")
+            return
+        models = ollama_models(self.cfg["ollama_endpoint"])
+        vision = choose_model(models, "vision", self.cfg)
+        if not vision or vision.split(":")[0] != \
+                self.cfg["vision_model"].split(":")[0]:
+            self._say("Ziggy",
+                      "I need a vision model first: run "
+                      f"`ollama pull {self.cfg['vision_model']}` "
+                      "(~1.7 GB), then tap Look again.", mood="think")
+            return
+        self._say("Ziggy", "Looking at your screen… (stays on this PC)",
+                  mood="think")
+        shot_dir = data_dir() / "screenshots"
+        shot_dir.mkdir(parents=True, exist_ok=True)
+        shot = shot_dir / "latest.png"
+        script = (
+            "Add-Type -AssemblyName System.Windows.Forms,System.Drawing; "
+            "$b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds; "
+            "$bmp = New-Object System.Drawing.Bitmap($b.Width, $b.Height); "
+            "$g = [System.Drawing.Graphics]::FromImage($bmp); "
+            "$g.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, "
+            "$b.Size); "
+            f"$bmp.Save('{shot}', "
+            "[System.Drawing.Imaging.ImageFormat]::Png)")
+
+        def work() -> None:
+            try:
+                subprocess.run(
+                    ["powershell", "-NoProfile", "-Command", script],
+                    capture_output=True, text=True, timeout=30,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                answer = vision_ask(
+                    str(shot),
+                    "Describe this Windows screen for its owner: what app "
+                    "is open, any errors or dialogs, and anything that "
+                    "needs attention. Be brief and specific.",
+                    vision, self.cfg["ollama_endpoint"])
+                self.brain.journal("Looked at the screen")
+            except Exception as exc:
+                answer = f"Couldn't look: {exc}"
             self.root.after(0, lambda: self._say(
-                "Ziggy", f"Local brain connected: Ollama "
-                         f"({self.cfg['ollama_model']}). Chat away — it "
-                         "never leaves this PC.", mood="happy"))
+                "Ziggy", answer, mood="talk", preview=str(shot)))
+
+        threading.Thread(target=work, daemon=True).start()
 
     def _brain_status(self) -> None:
         alive = ollama_alive(self.cfg["ollama_endpoint"])
@@ -292,12 +370,14 @@ class ZiggyWindow:
                 "Ziggy PC", f"{action['label']} — go?"):
             self._say("Ziggy", "Okay, staying put.", mood="idle")
             return
-        if kind in ("blender_build", "git_clone", "git_commit"):
+        if kind in ("blender_build", "git_clone", "git_commit",
+                    "blender_freeform", "self_update"):
             self._say("Ziggy", "Working on it…", mood="think")
             self.mood, self.mood_until = "think", time.time() + 900
 
             def work() -> None:
                 result = execute_action(action, self.brain.memory)
+                self.brain.journal(f"Ran: {action.get('label', kind)}")
                 if result is not None:
                     self.root.after(0, lambda: self._deliver(result))
 

@@ -98,3 +98,67 @@ class V2Tests(unittest.TestCase):
             self.brain.memory)
         self.assertIn("Committed", result.text)
         self.assertIn("clean", self.brain.handle("what changed").text)
+
+
+class V3Tests(unittest.TestCase):
+    def setUp(self):
+        self.brain = Brain(Memory(Path(os.environ["ZIGGY_PC_HOME"]) / "m3.json"))
+
+    def test_script_safety(self):
+        from ziggy_pc.agent import validate_blender_script
+        self.assertEqual(validate_blender_script(
+            "import bpy\nbpy.ops.mesh.primitive_cube_add()"), [])
+        self.assertTrue(validate_blender_script(
+            "import bpy, os\nos.system('x')"))
+        self.assertTrue(validate_blender_script("print('no bpy')"))
+
+    def test_freeform_parse_and_reject(self):
+        self.brain.llm_code = lambda prompt, system=None: (
+            "```python\nimport bpy\n"
+            "bpy.ops.mesh.primitive_cone_add()\n```")
+        r = self.brain.handle("build in blender: a stone arch")
+        self.assertEqual(r.action["kind"], "blender_freeform")
+        self.assertTrue(r.confirm)
+        self.brain.llm_code = lambda prompt, system=None: (
+            "```python\nimport bpy, subprocess\n```")
+        r = self.brain.handle("build in blender: something bad")
+        self.assertIsNone(r.action)
+        self.assertIn("rejected", r.text)
+
+    def test_routing_and_recall(self):
+        from ziggy_pc.agent import choose_model
+        models = ["llama3.2:latest", "qwen2.5-coder:7b", "moondream:latest"]
+        self.assertEqual(choose_model(models, "code", {}),
+                         "qwen2.5-coder:7b")
+        self.assertEqual(choose_model(models, "vision", {}),
+                         "moondream:latest")
+        self.brain.embedder = lambda t: [1.0, 0.0] if "raptor" in t \
+            else [0.0, 1.0]
+        self.brain.handle("remember that the raptor pounce is 5 seconds")
+        self.assertIn("raptor", self.brain.handle("recall raptor").text)
+
+    def test_apply_update(self):
+        import zipfile
+        from ziggy_pc.agent import apply_update
+        base = Path(os.environ["ZIGGY_PC_HOME"]) / "upd"
+        root = base / "ziggy-pc-agent"
+        (root / "ziggy_pc").mkdir(parents=True, exist_ok=True)
+        (root / "ziggy_pc" / "agent.py").write_text("old")
+        zpath = base / "rel.zip"
+        with zipfile.ZipFile(zpath, "w") as z:
+            z.writestr("ziggy-pc-agent/ziggy_pc/agent.py", "new")
+            z.writestr("ziggy-pc-agent/../evil.txt", "evil")
+        result = apply_update(zpath, root)
+        self.assertIn("Updated", result.text)
+        self.assertEqual((root / "ziggy_pc" / "agent.py").read_text(),
+                         "new")
+        self.assertFalse((base / "evil.txt").exists())
+
+    def test_vision_payload(self):
+        from ziggy_pc.agent import build_vision_payload
+        img = Path(os.environ["ZIGGY_PC_HOME"]) / "x.png"
+        img.write_bytes(b"\x89PNG")
+        payload = build_vision_payload(str(img), "what is this?",
+                                       "moondream")
+        self.assertEqual(payload["model"], "moondream")
+        self.assertTrue(payload["messages"][0]["images"][0])

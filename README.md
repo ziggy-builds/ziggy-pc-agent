@@ -72,6 +72,30 @@ Model/endpoint live in `Documents\ZiggyPC\config.json`
    to …”, “open project <name>”, “copy … to clipboard”,
    “what's on my clipboard”.
 
+## v3: imagination, routing, memory, eyes, self-update
+
+Pull the extra local models once (sizes approximate):
+`ollama pull qwen2.5-coder` · `ollama pull moondream` ·
+`ollama pull nomic-embed-text`
+
+1. **Free-form Blender** — “build in blender: a swamp with dead trees
+   and a stone arch”. The coder model writes the bpy script, a safety
+   scan rejects anything reaching outside the scene (no os/sys/network/
+   file access), you confirm, he builds + previews. Script quality
+   scales with the model.
+2. **Routed brain** — chat model talks, coder model writes code,
+   chosen automatically from what's installed; missing models are
+   named at startup with the exact pull command.
+3. **Semantic memory + journal** — notes get embeddings
+   (nomic-embed-text); “recall raptor” finds meaning, not just words.
+   “journal” reads today's log in `Documents\ZiggyPC\journal`.
+4. **Screen-aware** — 👁 Look screenshots your primary display and a
+   local vision model (moondream) describes it. Nothing leaves the PC.
+5. **Self-update** — “check for updates” reads the GitHub repo in
+   config (`update_repo`), downloads the release zip, backs up the
+   current version, installs, asks for a restart. Needs the repo
+   published with a release zip attached.
+
 ## Roadmap picks
 
 Wake word · screen-aware help (local vision model) · smarter
