@@ -17,8 +17,9 @@ from pathlib import Path
 import tkinter as tk
 from tkinter import messagebox
 
-from .agent import (Brain, Memory, Reply, data_dir, find_blender,
-                    find_git, ollama_alive, ollama_llm, ollama_models)
+from .agent import (Brain, Memory, Reply, data_dir, execute_action,
+                    find_blender, find_git, ollama_alive, ollama_llm,
+                    ollama_models)
 
 ROOT = Path(__file__).resolve().parent.parent
 ASSETS = ROOT / "assets"
@@ -64,6 +65,7 @@ class ZiggyWindow:
         self.mood = "idle"
         self.mood_until = 0.0
         self._drag = (0, 0)
+        self._previews = []
 
         self.root = tk.Tk()
         self.root.title("Ziggy PC")
@@ -106,6 +108,7 @@ class ZiggyWindow:
         bar = tk.Frame(self.root, bg=NAVY)
         bar.pack(fill="x", padx=10, pady=(0, 10))
         for label, fn in (("Help", lambda: self._send("help")),
+                          ("🎙 Mic", self._listen),
                           ("Voice", self._toggle_voice),
                           ("Autostart", self._autostart),
                           ("Brain", self._brain_status),
@@ -170,15 +173,72 @@ class ZiggyWindow:
             self._say("Ziggy", f"Autostart failed: {exc}", mood="think")
 
     # -- chat ---------------------------------------------------------------
-    def _say(self, who: str, text: str, mood: str = "idle") -> None:
+    def _say(self, who: str, text: str, mood: str = "idle",
+             preview: str | None = None) -> None:
         self.bubble.configure(state="normal")
-        self.bubble.insert("end", f"{who}: {text}\n\n")
+        self.bubble.insert("end", f"{who}: {text}\n")
+        if preview:
+            try:
+                img = tk.PhotoImage(file=preview)
+                img = img.subsample(2, 2)
+                self._previews.append(img)
+                self.bubble.image_create("end", image=img)
+                self.bubble.insert("end", "\n")
+            except Exception:
+                pass
+        self.bubble.insert("end", "\n")
         self.bubble.see("end")
         self.bubble.configure(state="disabled")
         self.mood = mood
         self.mood_until = time.time() + 4.0
         if who == "Ziggy" and self.cfg.get("voice"):
             speak(text)
+
+    def _listen(self) -> None:
+        """Push-to-talk: Windows speech recognition, one utterance."""
+        if sys.platform != "win32":
+            self._say("Ziggy", "Mic is Windows-only in v2.", mood="think")
+            return
+        self._say("Ziggy", "Listening… speak now.", mood="think")
+        script = (
+            "Add-Type -AssemblyName System.Speech; "
+            "$r = New-Object System.Speech.Recognition.SpeechRecognitionEngine; "
+            "$r.LoadGrammar((New-Object System.Speech.Recognition.DictationGrammar)); "
+            "$r.SetInputToDefaultAudioDevice(); "
+            "$r.BabbleTimeout = [TimeSpan]::FromSeconds(2); "
+            "$r.InitialSilenceTimeout = [TimeSpan]::FromSeconds(6); "
+            "try { $res = $r.Recognize([TimeSpan]::FromSeconds(15)); "
+            "if ($res) { Write-Output $res.Text } } "
+            "catch { Write-Output ('ERR:' + $_.Exception.Message) }")
+
+        def work() -> None:
+            try:
+                proc = subprocess.run(
+                    ["powershell", "-NoProfile", "-Command", script],
+                    capture_output=True, text=True, timeout=25,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                heard = (proc.stdout or "").strip().splitlines()
+                heard = heard[-1].strip() if heard else ""
+            except Exception as exc:
+                heard = f"ERR:{exc}"
+            self.root.after(0, lambda: self._heard(heard))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _heard(self, heard: str) -> None:
+        if not heard or heard.startswith("ERR:"):
+            self._say("Ziggy",
+                      "I didn't catch that. Check Windows Settings > "
+                      "Privacy > Microphone is on for desktop apps, "
+                      "then tap Mic and speak right away."
+                      + (f" ({heard[4:]})" if heard.startswith("ERR:")
+                         else ""),
+                      mood="think")
+            return
+        if not self.cfg.get("voice"):
+            self.cfg["voice"] = True
+            save_config(self.cfg)
+        self._send(heard)
 
     def _send(self, preset: str | None = None) -> None:
         text = preset or self.entry.get().strip()
@@ -196,27 +256,62 @@ class ZiggyWindow:
         threading.Thread(target=work, daemon=True).start()
 
     def _deliver(self, reply: Reply) -> None:
-        self._say("Ziggy", reply.text, mood=reply.mood)
+        self._say("Ziggy", reply.text, mood=reply.mood,
+                  preview=reply.preview)
         if not reply.action:
             return
+        action = reply.action
+        kind = action["kind"]
+        if kind == "timer":
+            def fire() -> None:
+                self.root.bell()
+                self._say("Ziggy", f"⏰ {action['text']}", mood="happy")
+                if self.cfg.get("voice"):
+                    speak(action["text"])
+            timer = threading.Timer(
+                action["seconds"],
+                lambda: self.root.after(0, fire))
+            timer.daemon = True
+            timer.start()
+            return
+        if kind == "clipboard_write":
+            self.root.clipboard_clear()
+            self.root.clipboard_append(action["text"])
+            return
+        if kind == "clipboard_read":
+            try:
+                text = self.root.clipboard_get()
+            except Exception:
+                text = ""
+            self._say("Ziggy",
+                      f"Clipboard: {text[:300]}" if text
+                      else "Clipboard is empty (or holds a picture).",
+                      mood="idle")
+            return
         if reply.confirm and not messagebox.askyesno(
-                "Ziggy PC", f"Open {reply.action['label']}?"):
+                "Ziggy PC", f"{action['label']} — go?"):
             self._say("Ziggy", "Okay, staying put.", mood="idle")
             return
-        kind, target = reply.action["kind"], reply.action["target"]
+        if kind in ("blender_build", "git_clone", "git_commit"):
+            self._say("Ziggy", "Working on it…", mood="think")
+            self.mood, self.mood_until = "think", time.time() + 900
+
+            def work() -> None:
+                result = execute_action(action, self.brain.memory)
+                if result is not None:
+                    self.root.after(0, lambda: self._deliver(result))
+
+            threading.Thread(target=work, daemon=True).start()
+            return
+        target = action["target"]
         try:
             if kind == "open_url":
                 webbrowser.open(target)
-            elif kind == "open_path":
+            elif kind in ("open_path", "open_app"):
                 if sys.platform == "win32":
-                    os.startfile(target)  # noqa: S606 - user-confirmed path
+                    os.startfile(target)  # noqa: S606 - user-confirmed
                 else:
                     subprocess.Popen(["xdg-open", target])
-            elif kind == "open_app":
-                if sys.platform == "win32":
-                    os.startfile(target)  # noqa: S606 - whitelisted app
-                else:
-                    subprocess.Popen([target])
         except Exception as exc:
             self._say("Ziggy", f"Couldn't open that: {exc}", mood="think")
 

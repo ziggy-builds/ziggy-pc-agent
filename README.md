@@ -57,8 +57,23 @@ Model/endpoint live in `Documents\ZiggyPC\config.json`
   delete them any time. `forget everything` clears memory in-chat.
 - Voice (button) uses Windows' built-in speech, off by default.
 
+## v2: all three upgrades
+
+1. **Live Blender control** — “make a red blender dino”, “build a village
+   in blender”: he runs Blender headless, shows a rendered preview in his
+   window, saves `scene.blend` under `Documents\ZiggyPC\blender_builds`.
+   Kinds: dino, tree, rock, house, character, forest, village + colours.
+   “open builds” opens the folder, “open blender” launches Blender.
+2. **Voice** — 🎙 Mic button: push-to-talk (Windows speech recognition),
+   he answers out loud. Needs mic permission for desktop apps in
+   Windows Settings > Privacy > Microphone.
+3. **GitHub + PC tools** — “clone owner/repo”, “what changed”,
+   “commit and push …” (always asks first), “remind me in 20 minutes
+   to …”, “open project <name>”, “copy … to clipboard”,
+   “what's on my clipboard”.
+
 ## Roadmap picks
 
-Mic input + wake word · screen-aware help · Blender live control
-(build scenes by talking) · GitHub clone/commit helper once Git is
-installed · game-dev mode wired to the Hatchling project.
+Wake word · screen-aware help (local vision model) · smarter
+coder model routing · semantic memory · desktop-pet mode ·
+game-dev mode wired to the Hatchling project.

@@ -52,3 +52,49 @@ class BrainTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class V2Tests(unittest.TestCase):
+    def setUp(self):
+        self.brain = Brain(Memory(Path(os.environ["ZIGGY_PC_HOME"]) / "m2.json"))
+
+    def test_blender_build_action(self):
+        import ziggy_pc.agent as A
+        orig = A.find_blender
+        A.find_blender = lambda: "/fake/blender"
+        try:
+            r = self.brain.handle("make a red blender dino")
+            self.assertEqual(r.action["kind"], "blender_build")
+            self.assertEqual(r.action["color"], "red")
+            self.assertTrue(r.confirm)
+            r = self.brain.handle("build a village in blender")
+            self.assertEqual(r.action["target"], "village")
+        finally:
+            A.find_blender = orig
+
+    def test_git_and_timer_and_clipboard_parse(self):
+        self.assertEqual(self.brain.handle(
+            "clone owner/repo").action["kind"], "git_clone")
+        r = self.brain.handle("remind me in 20 minutes to check the build")
+        self.assertEqual(r.action["seconds"], 1200)
+        self.assertEqual(r.action["text"], "check the build")
+        r = self.brain.handle("copy hello cat to clipboard")
+        self.assertEqual(r.action["text"], "hello cat")
+        r = self.brain.handle("commit and push v2 wiring")
+        self.assertTrue(r.action["push"])
+
+    def test_git_commit_execute(self):
+        import subprocess
+        from ziggy_pc.agent import execute_action
+        repo = Path(os.environ["ZIGGY_PC_HOME"]) / "repo"
+        repo.mkdir(exist_ok=True)
+        subprocess.run(["git", "init", "-q", "-b", "main", str(repo)])
+        subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@t.t"])
+        subprocess.run(["git", "-C", str(repo), "config", "user.name", "t"])
+        (repo / "a.txt").write_text("hi")
+        self.brain.memory.facts["last_repo"] = str(repo)
+        result = execute_action(
+            {"kind": "git_commit", "message": "first", "push": False},
+            self.brain.memory)
+        self.assertIn("Committed", result.text)
+        self.assertIn("clean", self.brain.handle("what changed").text)

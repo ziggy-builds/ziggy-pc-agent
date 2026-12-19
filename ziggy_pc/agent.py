@@ -11,6 +11,8 @@ import os
 import platform
 import re
 import shutil
+import subprocess
+import time
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
@@ -18,7 +20,7 @@ from datetime import datetime
 from pathlib import Path
 
 APP_NAME = "ZiggyPC"
-VERSION = "1.0.0"
+VERSION = "2.0.0"
 
 KNOWN_APPS = {
     "notepad": "notepad.exe", "calculator": "calc.exe", "paint": "mspaint.exe",
@@ -55,8 +57,9 @@ def data_dir() -> Path:
 class Reply:
     text: str
     mood: str = "idle"          # idle | talk | think | happy | sleep
-    action: dict | None = None  # {kind: open_app|open_url|open_path, target, label}
+    action: dict | None = None  # {kind: ..., target, label, ...}
     confirm: bool = False       # GUI should ask before running the action
+    preview: str | None = None  # image file to show in the chat bubble
 
 
 @dataclass
@@ -122,7 +125,40 @@ def ollama_models(endpoint: str = "http://localhost:11434") -> list[str]:
         return []
 
 
+_SCATTER = (
+    "import random\nrandom.seed(11)\n"
+    "def _m(name, rgb):\n"
+    "    m = bpy.data.materials.new(name); m.use_nodes = True\n"
+    "    m.node_tree.nodes['Principled BSDF'].inputs['Base Color'].default_value = (*rgb, 1)\n"
+    "    return m\n"
+    "TRUNK = _m('Trunk', (0.32, 0.2, 0.12))\n"
+    "LEAF = _m('Leaf', (0.14, 0.42, 0.2))\n"
+    "WALL = _m('Wall', (0.85, 0.78, 0.64))\n"
+    "ROOF = _m('Roof', (0.55, 0.22, 0.14))\n"
+    "def _paint(mat):\n"
+    "    bpy.context.object.data.materials.append(mat)\n"
+    "def tree(x,y,s):\n"
+    "    bpy.ops.mesh.primitive_cylinder_add(radius=0.16*s, depth=1.5*s, location=(x,y,0.75*s)); _paint(TRUNK)\n"
+    "    for i,(z,r) in enumerate([(1.9,1.1),(2.6,0.85),(3.2,0.58)]):\n"
+    "        bpy.ops.mesh.primitive_cone_add(radius1=r*s, depth=1.4*s, location=(x,y,z*s)); _paint(LEAF)\n"
+    "def house(x,y,rot):\n"
+    "    bpy.ops.mesh.primitive_cube_add(size=2, location=(x,y,1)); _paint(WALL)\n"
+    "    bpy.context.object.rotation_euler.z=rot\n"
+    "    bpy.ops.mesh.primitive_cone_add(vertices=4, radius1=1.85, depth=1.2, location=(x,y,2.6)); _paint(ROOF)\n"
+    "    bpy.context.object.rotation_euler.z=rot+0.785398\n"
+)
+
 BLENDER_TEMPLATES = {
+    "forest": ("a little forest",
+               _SCATTER +
+               "for i in range(14):\n"
+               "    tree(random.uniform(-6,6), random.uniform(-5,5), random.uniform(0.7,1.5))\n"),
+    "village": ("a tiny village",
+                _SCATTER +
+                "for (x,y,r) in [(-3.4,-1.5,0.2),(0,-2.6,-0.15),(3.4,-1.2,0.35),(-1.8,2.2,0.9),(2.2,2.4,1.2)]:\n"
+                "    house(x,y,r)\n"
+                "for i in range(10):\n"
+                "    tree(random.uniform(-6.5,6.5), random.uniform(-5,5), random.uniform(0.6,1.2))\n"),
     "tree": ("a low-poly tree",
              "bpy.ops.mesh.primitive_cylinder_add(radius=0.18, depth=1.6, location=(0,0,0.8))\n"
              "trunk=bpy.context.object; trunk.name='Trunk'\n"
@@ -169,8 +205,72 @@ BLENDER_TEMPLATES = {
 }
 
 
-def make_blender_script(kind: str, out_dir: Path | None = None) -> Path:
+COLORS = {"red": (0.72, 0.14, 0.12), "blue": (0.12, 0.3, 0.75),
+          "green": (0.16, 0.55, 0.25), "gold": (0.85, 0.58, 0.12),
+          "purple": (0.45, 0.2, 0.65), "teal": (0.0, 0.55, 0.55),
+          "orange": (0.9, 0.45, 0.1), "pink": (0.9, 0.45, 0.6)}
+
+_RENDER_BLOCK = """
+
+# --- Ziggy live-build: camera, light, ground, preview render, save .blend
+import os, sys, math
+argv = sys.argv[sys.argv.index('--') + 1:] if '--' in sys.argv else []
+out = argv[argv.index('--out') + 1] if '--out' in argv else None
+bpy.ops.mesh.primitive_plane_add(size=40, location=(0, 0, 0))
+ground = bpy.context.object; ground.name = 'Ground'
+gm = bpy.data.materials.new('GroundMat'); gm.use_nodes = True
+gm.node_tree.nodes['Principled BSDF'].inputs['Base Color'].default_value = (0.16, 0.2, 0.16, 1)
+ground.data.materials.append(gm)
+from mathutils import Vector
+_pts = []
+for _o in bpy.context.scene.objects:
+    if _o.type == 'MESH' and _o.name != 'Ground':
+        _pts += [_o.matrix_world @ Vector(c) for c in _o.bound_box]
+if _pts:
+    _lo = Vector((min(p.x for p in _pts), min(p.y for p in _pts),
+                  min(p.z for p in _pts)))
+    _hi = Vector((max(p.x for p in _pts), max(p.y for p in _pts),
+                  max(p.z for p in _pts)))
+    _center, _radius = (_lo + _hi) / 2, max((_hi - _lo).length / 2, 1.0)
+else:
+    _center, _radius = Vector((0, 0, 1)), 2.0
+_cam_loc = _center + Vector((0.62, -0.78, 0.45)).normalized() * (_radius * 2.7 + 2.5)
+bpy.ops.object.camera_add(location=_cam_loc)
+cam = bpy.context.object
+cam.rotation_euler = (_center - _cam_loc).to_track_quat('-Z', 'Y').to_euler()
+bpy.context.scene.camera = cam
+bpy.ops.object.light_add(type='SUN', location=(4, -3, 8))
+bpy.context.object.data.energy = 4.5
+scene = bpy.context.scene
+scene.render.engine = 'CYCLES'
+scene.cycles.samples = 24
+scene.render.resolution_x = 640
+scene.render.resolution_y = 480
+if out:
+    os.makedirs(out, exist_ok=True)
+    scene.render.filepath = os.path.join(out, 'preview.png')
+    bpy.ops.render.render(write_still=True)
+    bpy.ops.wm.save_as_mainfile(filepath=os.path.join(out, 'scene.blend'))
+print('ZIGGY_BUILD_DONE', out)
+"""
+
+
+def make_blender_script(kind: str, out_dir: Path | None = None,
+                        color: str | None = None) -> Path:
     label, body = BLENDER_TEMPLATES[kind]
+    _defaults = {"dino": "green", "tree": "green", "rock": "orange",
+                 "house": "orange", "character": "teal"}
+    if color not in COLORS and kind in _defaults:
+        color = _defaults[kind]
+    if color in COLORS:
+        rgb = COLORS[color]
+        body += (
+            "\n_mat = bpy.data.materials.new('ZiggyColor'); _mat.use_nodes = True\n"
+            f"_mat.node_tree.nodes['Principled BSDF'].inputs['Base Color']"
+            f".default_value = ({rgb[0]}, {rgb[1]}, {rgb[2]}, 1)\n"
+            "for _o in bpy.context.scene.objects:\n"
+            "    if _o.type == 'MESH' and _o.name != 'Ground':\n"
+            "        _o.data.materials.clear(); _o.data.materials.append(_mat)\n")
     folder = (out_dir or data_dir()) / "blender_scripts"
     folder.mkdir(parents=True, exist_ok=True)
     path = folder / f"make_{kind}.py"
@@ -180,8 +280,8 @@ def make_blender_script(kind: str, out_dir: Path | None = None) -> Path:
         'Headless: blender -b --python make_' + kind + '.py\n"""\n'
         "import bpy\n\n"
         "bpy.ops.object.select_all(action='SELECT')\n"
-        "bpy.ops.object.delete()\n\n" + body +
-        "\nprint('ZIGGY_DONE " + kind + "')\n", encoding="utf-8")
+        "bpy.ops.object.delete()\n\n" + body + _RENDER_BLOCK,
+        encoding="utf-8")
     return path
 
 
@@ -249,7 +349,10 @@ class Brain:
                 "• “find files called hatchling”\n"
                 "• “remember that …” / “what do you remember”\n"
                 "• “github search godot ai”\n"
-                "• “make a blender dino” (tree / rock / house / character too)\n"
+                "• “make a blender dino” — builds live + preview (tree/rock/house/character/forest/village, colours too)\n"
+                "• “clone owner/repo”, “what changed”, “commit and push …”\n"
+                "• “remind me in 20 minutes to …”, “open project hatchling”\n"
+                "• Mic button: talk to me, I talk back\n"
                 "• “blender status”, “git status”, “ollama status”, “time”\n"
                 "Install Ollama and I can also just chat and think locally.",
                 mood="happy")
@@ -330,21 +433,27 @@ class Brain:
                          "built in Blender either way — the .blend source is "
                          "in my folder.", mood="think")
 
-        m = re.search(r"blender (?:script )?(?:for )?(?:a |an )?"
-                      r"(tree|rock|dino|house|character)", t)
-        if m or re.match(r"make (?:a |an )?(tree|rock|dino|house|character)", t):
-            kind = (m or re.match(
-                r"make (?:a |an )?(tree|rock|dino|house|character)", t)).group(1)
-            path = make_blender_script(kind)
-            exe = find_blender()
-            extra = ("Blender is installed, so I can run it headless if you "
-                     "say “run it”." if exe else
-                     "Once Blender is installed, open it > Scripting > "
-                     "Open this file > Run Script.")
-            return Reply(f"Made you a Blender script for "
-                         f"{BLENDER_TEMPLATES[kind][0]}:\n{path}\n{extra}",
-                         mood="happy",
-                         action={"kind": "open_path", "target": str(path.parent),
+        m = re.search(r"(?:make|build)(?: me)? (?:a |an )?(?:blender )?"
+                      r"(?:(\w+) )?(?:blender )?"
+                      r"(dino|tree|rock|house|character|forest|village)"
+                      r"(?: in blender)?", t)
+        if m and ("blender" in t or t.startswith(("make", "build"))):
+            color = m.group(1) if m.group(1) in COLORS else None
+            kind = m.group(2)
+            script = make_blender_script(kind, color=color)
+            if find_blender():
+                return Reply(
+                    f"Ready to build {BLENDER_TEMPLATES[kind][0]}"
+                    f"{' in ' + color if color else ''} live in Blender "
+                    f"(script saved: {script.name}). Go?",
+                    mood="think", confirm=True,
+                    action={"kind": "blender_build", "target": kind,
+                            "color": color,
+                            "label": f"Blender build: {kind}"})
+            return Reply(f"Script ready: {script}\nInstall Blender and "
+                         "I'll build it live with a preview.", mood="think",
+                         action={"kind": "open_path",
+                                 "target": str(script.parent),
                                  "label": "blender_scripts folder"})
 
         if t in ("git status", "github status", "is git installed"):
@@ -380,11 +489,24 @@ class Brain:
         m = re.match(r"open (?:the )?(.+)", t)
         if m:
             target = m.group(1).strip()
+            if target == "blender" and find_blender():
+                return Reply("Opening Blender…", mood="happy",
+                             action={"kind": "open_app",
+                                     "target": find_blender(),
+                                     "label": "Blender"}, confirm=True)
             if target in KNOWN_SITES:
                 return Reply(f"Opening {target}…", mood="happy",
                              action={"kind": "open_url",
                                      "target": KNOWN_SITES[target],
                                      "label": target}, confirm=True)
+            if target == "blender":
+                exe = find_blender()
+                if exe:
+                    return Reply("Opening Blender…", mood="happy",
+                                 action={"kind": "open_app", "target": exe,
+                                         "label": "Blender"}, confirm=True)
+                return Reply("Blender isn't installed yet — "
+                             "“install blender”.", mood="think")
             if target in KNOWN_APPS:
                 return Reply(f"Opening {target}…", mood="happy",
                              action={"kind": "open_app",
@@ -404,6 +526,93 @@ class Brain:
         if t in ("sleep", "go to sleep", "bye", "goodbye"):
             return Reply("Powering down my ears. Click me when you need me.",
                          mood="sleep")
+
+        m = re.match(r"clone ([\w.-]+/[\w.-]+)$", t)
+        if m:
+            return Reply(f"Clone {m.group(1)} into my repos folder?",
+                         mood="think", confirm=True,
+                         action={"kind": "git_clone", "target": m.group(1),
+                                 "label": f"clone {m.group(1)}"})
+
+        if t in ("what changed", "repo status", "git changes"):
+            git, repo = find_git(), self.memory.facts.get("last_repo")
+            if not git or not repo:
+                return Reply("No repo wired yet — “clone owner/repo” first.",
+                             mood="think")
+            _, branch = _run([git, "-C", repo, "branch", "--show-current"],
+                             timeout=30)
+            _, status = _run([git, "-C", repo, "status", "--short"],
+                             timeout=30)
+            return Reply(f"{Path(repo).name} on {branch or '?'}:\n"
+                         + (status or "clean — nothing changed."),
+                         mood="idle")
+
+        m = re.match(r"commit( and push)? (.+)", t)
+        if m:
+            message = raw[m.start(2):].strip()
+            push = bool(m.group(1))
+            repo_name = Path(self.memory.facts.get("last_repo", "?")).name
+            return Reply(f"{'Commit + push' if push else 'Commit'} "
+                         f"“{message}” in {repo_name}?",
+                         mood="think", confirm=True,
+                         action={"kind": "git_commit", "message": message,
+                                 "push": push,
+                                 "label": "git commit"
+                                 + (" + push" if push else "")})
+
+        m = re.match(r"(?:remind me|timer)(?: in)? (\d+) "
+                     r"(second|minute|hour)s?(?: to (.+))?", t)
+        if m:
+            amount, unit = int(m.group(1)), m.group(2)
+            seconds = amount * {"second": 1, "minute": 60,
+                                "hour": 3600}[unit]
+            what = (raw[m.start(3):].strip() if m.group(3)
+                    else "timer done")
+            return Reply(f"Okay — in {amount} {unit}"
+                         f"{'s' if amount != 1 else ''}: {what}",
+                         mood="happy",
+                         action={"kind": "timer", "seconds": seconds,
+                                 "text": what, "label": "timer"})
+
+        m = re.match(r"open project (.+)", t)
+        if m:
+            needle = m.group(1).strip().lower()
+            for root_name in ("Documents", "Desktop", "Downloads"):
+                root = Path.home() / root_name
+                if not root.exists():
+                    continue
+                for child in sorted(root.iterdir()):
+                    if child.is_dir() and needle in child.name.lower():
+                        self.memory.facts["last_repo"] = str(child)
+                        self.memory.save()
+                        return Reply(f"Opening project {child.name}…",
+                                     mood="happy", confirm=True,
+                                     action={"kind": "open_path",
+                                             "target": str(child),
+                                             "label": child.name})
+            return Reply(f"No project folder matching “{needle}” in "
+                         "Documents/Desktop/Downloads.", mood="think")
+
+        if t in ("open builds", "open blender builds"):
+            folder = data_dir() / "blender_builds"
+            folder.mkdir(parents=True, exist_ok=True)
+            return Reply("Opening your Blender builds…", mood="happy",
+                         confirm=True,
+                         action={"kind": "open_path", "target": str(folder),
+                                 "label": "blender_builds"})
+
+        if t in ("what's on my clipboard", "whats on my clipboard",
+                 "read clipboard", "clipboard"):
+            return Reply("Checking your clipboard…", mood="think",
+                         action={"kind": "clipboard_read",
+                                 "label": "clipboard"})
+
+        m = re.match(r"copy (.+) to (?:the )?clipboard", t)
+        if m:
+            return Reply("Copied.", mood="happy",
+                         action={"kind": "clipboard_write",
+                                 "text": raw[m.start(1):m.end(1)].strip(),
+                                 "label": "clipboard"})
 
         # free chat: local LLM if wired, else honest offline fallback
         if self.llm is not None:
@@ -450,3 +659,95 @@ def ollama_alive(endpoint: str = "http://localhost:11434") -> bool:
             return resp.status == 200
     except Exception:
         return False
+
+
+# ---------------------------------------------------------------------------
+# v2 execution layer: actions the GUI runs only after the user confirms.
+# ---------------------------------------------------------------------------
+
+def _run(cmd: list[str], timeout: int = 300) -> tuple[int, str]:
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True,
+                              timeout=timeout)
+        return proc.returncode, (proc.stdout + proc.stderr).strip()
+    except Exception as exc:
+        return 1, str(exc)
+
+
+def blender_build(kind: str, color: str | None = None) -> Reply:
+    exe = find_blender()
+    if not exe:
+        return Reply("Blender isn't installed yet — say “install blender”.",
+                     mood="think")
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    out = data_dir() / "blender_builds" / f"{kind}_{stamp}"
+    out.mkdir(parents=True, exist_ok=True)
+    script = make_blender_script(kind, color=color)
+    code, log = _run([exe, "-b", "--factory-startup", "--python",
+                      str(script), "--", "--out", str(out)], timeout=600)
+    preview = out / "preview.png"
+    if code != 0 or not preview.exists():
+        return Reply(f"Blender build failed. Last lines:\n"
+                     + "\n".join(log.splitlines()[-6:]), mood="think")
+    return Reply(f"Built {BLENDER_TEMPLATES[kind][0]}"
+                 f"{' in ' + color if color else ''} in Blender.\n"
+                 f"Scene: {out / 'scene.blend'}\n"
+                 "Say “open builds” to see the folder.",
+                 mood="happy", preview=str(preview),
+                 action={"kind": "open_path", "target": str(out),
+                         "label": "build folder"})
+
+
+def git_clone(repo: str, memory: Memory) -> Reply:
+    git = find_git()
+    if not git:
+        return Reply("Git isn't installed yet — say “install git”.",
+                     mood="think")
+    dest = data_dir() / "repos" / repo.split("/")[-1]
+    if dest.exists():
+        memory.facts["last_repo"] = str(dest)
+        memory.save()
+        return Reply(f"Already have it: {dest}", mood="happy")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    code, log = _run([git, "clone", f"https://github.com/{repo}.git",
+                      str(dest)], timeout=600)
+    if code != 0:
+        return Reply("Clone failed:\n" + "\n".join(log.splitlines()[-5:]),
+                     mood="think")
+    memory.facts["last_repo"] = str(dest)
+    memory.save()
+    return Reply(f"Cloned {repo} to {dest}", mood="happy",
+                 action={"kind": "open_path", "target": str(dest),
+                         "label": dest.name})
+
+
+def git_commit(message: str, push: bool, memory: Memory) -> Reply:
+    git = find_git()
+    repo = memory.facts.get("last_repo")
+    if not git or not repo:
+        return Reply("No repo wired yet — clone one first: "
+                     "“clone owner/repo”.", mood="think")
+    code, log = _run([git, "-C", repo, "add", "-A"], timeout=120)
+    code, log = _run([git, "-C", repo, "commit", "-m", message], timeout=120)
+    if code != 0:
+        return Reply("Nothing committed:\n"
+                     + "\n".join(log.splitlines()[-4:]), mood="think")
+    text = f"Committed in {Path(repo).name}: “{message}”"
+    if push:
+        code, log = _run([git, "-C", repo, "push"], timeout=300)
+        text += ("\nPushed to GitHub." if code == 0 else
+                 "\nPush failed (signed in to GitHub?):\n"
+                 + "\n".join(log.splitlines()[-4:]))
+    return Reply(text, mood="happy")
+
+
+def execute_action(action: dict, memory: Memory) -> Reply | None:
+    """Run a confirmed action. None = GUI handles it (open/clipboard/timer)."""
+    kind = action.get("kind")
+    if kind == "blender_build":
+        return blender_build(action["target"], action.get("color"))
+    if kind == "git_clone":
+        return git_clone(action["target"], memory)
+    if kind == "git_commit":
+        return git_commit(action["message"], action.get("push", False), memory)
+    return None
