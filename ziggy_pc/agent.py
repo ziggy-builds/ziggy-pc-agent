@@ -26,15 +26,17 @@ try:
                        parse_clock, tokens)
     from . import desktop_control as dc
     from .memvid_memory import MemvidIndex, install_memvid_venv
+    from .proactive import ProactiveCheckins
 except ImportError:  # direct script use
     from mind import (ABOUT_CAT_BUDGET, NOTES_BUDGET, Mind,
                       facet_for, in_quiet_hours, next_daily,
                       parse_clock, tokens)
     import desktop_control as dc
     from memvid_memory import MemvidIndex, install_memvid_venv
+    from proactive import ProactiveCheckins
 
 APP_NAME = "ZiggyPC"
-VERSION = "5.0.0"
+VERSION = "5.1.0"
 
 KNOWN_APPS = {
     "notepad": "notepad.exe", "calculator": "calc.exe", "paint": "mspaint.exe",
@@ -489,7 +491,7 @@ class Brain:
 
     def __init__(self, memory: Memory | None = None, llm=None,
                  llm_code=None, embedder=None, config: dict | None = None,
-                 desktop=None, memvid=None):
+                 desktop=None, memvid=None, proactive_fetcher=None):
         self.memory = (memory or Memory()).load()
         self.llm = llm
         self.llm_code = llm_code or llm
@@ -517,6 +519,18 @@ class Brain:
         # stays the source of truth; absent SDK = cosine fallback.
         self._memvid = memvid
         self._memvid_injected = memvid is not None
+        # Proactive check-ins (v5.1.0): baselines/caps/pending in
+        # proactive.json; network only on the app tick, fetcher
+        # injectable for tests. config.json may carry
+        # "proactive": {...} overrides / "proactive_watch_files".
+        proactive_cfg = dict(self.config.get("proactive") or {})
+        if self.config.get("proactive_watch_files"):
+            proactive_cfg.setdefault(
+                "watch_files",
+                self.config["proactive_watch_files"])
+        self.proactive = ProactiveCheckins(
+            data_dir(), fetcher=proactive_fetcher,
+            config=proactive_cfg)
 
     # -- last Blender build (survives restart, unlike chat history) ------
     def _remember_build(self, desc: str) -> None:
@@ -524,7 +538,9 @@ class Brain:
             folder = data_dir()
             folder.mkdir(parents=True, exist_ok=True)
             (folder / "last_build.json").write_text(
-                json.dumps({"desc": desc}), encoding="utf-8")
+                json.dumps({"desc": desc, "at": time.time(),
+                            "finished": False}),
+                encoding="utf-8")
         except Exception:
             pass
 
@@ -536,6 +552,23 @@ class Brain:
             return desc or None
         except Exception:
             return None
+
+    def note_build_finished(self, desc: str | None,
+                            ok: bool = True) -> None:
+        """Completion marker the proactive tick watches: flips
+        last_build.json to finished so a build that lands while
+        Cat is away becomes a check-in (never at request time)."""
+        try:
+            folder = data_dir()
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / "last_build.json").write_text(
+                json.dumps({"desc": (desc or self._last_build()
+                                     or "a build"),
+                            "at": time.time(), "finished": True,
+                            "ok": bool(ok)}),
+                encoding="utf-8")
+        except Exception:
+            pass
 
     def journal(self, event: str) -> None:
         try:
@@ -1245,7 +1278,8 @@ class Brain:
             pass
         return self.mind.idle_thought(tail)
 
-    def appraise_result(self, kind: str, result) -> None:
+    def appraise_result(self, kind: str, result,
+                        label: str | None = None) -> None:
         """Build/tool outcomes feed valence/arousal mood."""
         if result is None:
             return
@@ -1261,6 +1295,9 @@ class Brain:
         elif getattr(result, "mood", "") == "happy":
             self.mind.appraise("build_success" if build
                                else "tool_success")
+        if build and (failed
+                      or getattr(result, "mood", "") == "happy"):
+            self.note_build_finished(label, ok=not failed)
 
     def _extra_recall(self, query: str, exclude=()) -> list[str]:
         """Journal + session-log hits (simple scan, deduped)."""
@@ -1302,6 +1339,83 @@ class Brain:
             if len(out) >= 4:
                 break
         return out
+
+    # -- proactive check-ins (v5.1.0) ----------------------------------
+    def tick_proactive(self, now: datetime | None = None,
+                       force: bool = False) -> list[Reply]:
+        """App-timer tick: real changes vs baseline only, quiet
+        hours/caps/cooldowns inside the engine. Network fetches
+        happen here on the GUI's worker thread (the tick timer,
+        or Cat's own "check now"), never on the window thread.
+        force=True is Cat's "check now"."""
+        messages = self.proactive.tick(
+            now=now, mood_label=self.mind.mood_label(),
+            drives=dict(self.mind.drives),
+            valence=self.mind.valence, force=force)
+        replies = []
+        for message in messages:
+            self.journal("Proactive check-in ("
+                         + ", ".join(message["sources"]) + "): "
+                         + message["text"].splitlines()[0][:120])
+            self.mind.sessions.append("assistant", message["text"])
+            replies.append(Reply(message["text"],
+                                 mood=message["mood"]))
+        return replies
+
+    def _proactive_route(self, raw: str, t: str) -> Reply | None:
+        """check-ins off/on/status, check now, watch file."""
+        m = re.match(r"(?:turn )?(?:check-?ins?|proactive"
+                     r"(?: check-?ins?)?) (off|on)$", t)
+        if m:
+            on = m.group(1) == "on"
+            self.proactive.set_enabled(on)
+            self.journal(f"Proactive check-ins "
+                         f"{'on' if on else 'off'}")
+            return Reply(
+                "Check-ins on. I'll only message first on a real "
+                "change — Primal Frontier plays, GalaxyWrites "
+                "shelf/price changes, a build finishing while "
+                "you're away, or a long absence — max 2 a day, "
+                "quiet 23:00–08:00. First look at each just sets "
+                "my baseline, silently."
+                if on else
+                "Check-ins off. I won't poll or message first; "
+                "“check now” still works when you ask, and "
+                "“check-ins on” brings them back.",
+                mood="happy" if on else "idle")
+        if t in ("check-in status", "check-ins status",
+                 "checkin status", "proactive status",
+                 "check-ins", "check-in"):
+            return Reply(self.proactive.summary(), mood="idle")
+        if t in ("check now", "check in now", "check-ins now",
+                 "proactive check"):
+            replies = self.tick_proactive(force=True)
+            if replies:
+                return replies[0]
+            return Reply(
+                "Checked just now — nothing new since my last "
+                "baseline, so no check-in owed.\n"
+                + self.proactive.summary(), mood="idle")
+        m = re.match(r"watch file (.+)$", raw, re.IGNORECASE)
+        if m:
+            path = m.group(1).strip().strip('"')
+            self.proactive.watch_file(path)
+            return Reply(
+                f"Watching {path}. First look just sets my "
+                "baseline; if it appears/changes and settles "
+                "(writer finished) while you're away, I'll "
+                "check in. “stop watching "
+                f"{Path(path).name}” ends it.", mood="happy")
+        m = re.match(r"(?:stop watching|unwatch(?: file)?) (.+)$",
+                     raw, re.IGNORECASE)
+        if m:
+            gone = self.proactive.unwatch_file(m.group(1))
+            return Reply(
+                "Stopped watching that file." if gone else
+                "I wasn't watching that. “check-in status” "
+                "lists watched files.",
+                mood="idle" if gone else "think")
+        return None
 
     # -- scheduled jobs -------------------------------------------------
     def tick_jobs(self, now: datetime | None = None) -> list[Reply]:
@@ -1550,6 +1664,7 @@ class Brain:
         """
         if text.strip():
             self.mind.touch(text.strip())
+            self.proactive.note_interaction()
         reply = self._handle(text)
         normalized = re.sub(r"\s+", " ", reply.text.strip().lower())
         if normalized and normalized == self._last_reply_text:
@@ -1593,6 +1708,7 @@ class Brain:
                 "• “show your soul” / “reset soul” — my editable SOUL.md flavour\n"
                 "• “your opinions”, “change your mind about X to …” — settled, stored opinions\n"
                 "• “jobs”, “remind me daily at 9am to …”, “every 2 hours remind me to …”, “cancel job 1” — scheduled jobs, quiet hours 23:00–08:00\n"
+                "• “check-in status”, “check-ins off/on”, “check now”, “watch file <path>” — I message first only on real changes (Primal Frontier plays, GalaxyWrites shelf, finished builds, long absence), max 2/day\n"
                 "• 👁 Look button: I describe your screen (local vision)\n"
                 "• “install desktop hands” — real clicks/typing in your apps (asks first, headless by default)\n"
                 "• “what's open”, “look at notepad”, “click Save in notepad”, “type hi into Search in chrome”\n"
@@ -1612,6 +1728,10 @@ class Brain:
         personality_reply = self._personality_route(raw, t)
         if personality_reply is not None:
             return personality_reply
+
+        proactive_reply = self._proactive_route(raw, t)
+        if proactive_reply is not None:
+            return proactive_reply
 
         desktop_reply = self._desktop_route(raw, t)
         if desktop_reply is not None:

@@ -573,6 +573,9 @@ class ZiggyWindow:
     def __init__(self) -> None:
         self.cfg = load_config()
         self.brain = Brain(Memory(), config=self.cfg)
+        # Absence check-in grace hour after launch: the greeting
+        # covers Cat's return (see proactive.note_startup).
+        self.brain.proactive.note_startup()
         self.mood = "idle"
         self.mood_until = 0.0
         self._drag = (0, 0)
@@ -663,6 +666,8 @@ class ZiggyWindow:
         self._last_chat = __import__("time").time()
         self.root.after(600_000, self._idle_thought)
         self.root.after(5_000, self._jobs_tick)
+        self._proactive_busy = False
+        self.root.after(20_000, self._proactive_tick)
         self._animate()
         self.entry.focus_set()
 
@@ -684,6 +689,31 @@ class ZiggyWindow:
         except Exception:
             pass
         self.root.after(60_000, self._jobs_tick)
+
+    def _proactive_tick(self) -> None:
+        """Proactive check-ins (v5.1.0): checked every minute on a
+        thread (public-page fetches must never freeze the window);
+        the engine itself polls each source at most every 30 min
+        and enforces quiet hours/caps. Delivery back on GUI thread."""
+        if not self._proactive_busy:
+            self._proactive_busy = True
+
+            def work() -> None:
+                try:
+                    replies = self.brain.tick_proactive()
+                except Exception:
+                    replies = []
+                self._proactive_busy = False
+                for reply in replies:
+                    self.root.after(
+                        0, lambda r=reply: self._deliver_proactive(r))
+
+            threading.Thread(target=work, daemon=True).start()
+        self.root.after(60_000, self._proactive_tick)
+
+    def _deliver_proactive(self, reply) -> None:
+        self._last_chat = time.time()   # she just spoke; no idle
+        self._deliver(reply)            # thought right behind it
 
     def _load_anim(self) -> None:
         self.anim = {}
@@ -1063,7 +1093,9 @@ class ZiggyWindow:
                         _reset_voice_client("chatterbox")
                     elif kind == "install_memvid":
                         self.brain.reset_memvid()
-                self.brain.appraise_result(kind, result)
+                self.brain.appraise_result(
+                    kind, result,
+                    label=action.get("label", kind))
                 self.brain.journal(f"Ran: {action.get('label', kind)}")
                 if result is not None:
                     self.root.after(0, lambda: self._deliver(result))

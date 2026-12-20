@@ -278,3 +278,23 @@ daily at 9am to …", "every 2 hours remind me to …", "jobs",
 "cancel job 1" — and "remind me in 20 minutes" works as before,
 now restart-proof. `drives.json` migrates v1→v2 preserving
 state. Full detail: `docs/personality.md`.
+
+### v5.1.0: proactive check-ins — she messages first, sparingly
+
+Nova now notices real changes and speaks first, but only then:
+Primal Frontier plays rising on its public Treehouse page, a
+product/price/count change on the public GalaxyWrites Payhip
+storefront, a build finishing while Cat's away (or a watched
+output file settling — "watch file <path>"), or 48 hours without
+a chat. Every check-in is measured against a persisted baseline
+in `proactive.json`; the first look at each source sets the
+baseline silently, and a page she can't parse means no message,
+never an invented number. Anti-spam is structural: quiet hours
+23:00–08:00, max 2 a day, at least 4 hours apart, per-source
+cooldowns, simultaneous changes combined into one message, held
+news expiring after 48h. Tone follows her drives/mood; facts stay
+exact. "check-in status" shows baselines and anything waiting,
+"check-ins off/on" is the switch (off stops polling entirely),
+"check now" polls immediately on request. Network checks run
+only on the app tick, at most every 30 minutes per source, public
+pages only. Full detail: `docs/proactive-checkins.md`.
