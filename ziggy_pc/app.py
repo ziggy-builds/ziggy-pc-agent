@@ -1065,7 +1065,19 @@ class ZiggyWindow:
             return
         if reply.confirm and not messagebox.askyesno(
                 "Ziggy PC", f"{action['label']} — go?"):
-            self._say(self.name, "Okay, staying put.", mood="idle")
+            # Self-improvement loop: a declined stage is journaled
+            # and the stage stays exactly where it was (v5.2.0).
+            if kind in ("upgrade_clone", "upgrade_install",
+                        "upgrade_skip_setup", "upgrade_keep",
+                        "upgrade_rollback"):
+                self.brain.note_upgrade_declined(kind)
+                self._say(self.name,
+                          "Okay — that upgrade stage stays put. "
+                          "“upgrade status” shows where we are.",
+                          mood="idle")
+            else:
+                self._say(self.name, "Okay, staying put.",
+                          mood="idle")
             return
         if kind in ("blender_build", "git_clone", "git_clone_batch",
                     "git_commit",
@@ -1073,6 +1085,9 @@ class ZiggyWindow:
                     "render_anim", "create_repo", "github_login", "upgrade_brain", "hunyuan", "install_voice",
                     "install_expressive_voice", "install_qwen_voice",
                     "install_memvid", "desktop_install",
+                    "upgrade_clone", "upgrade_install",
+                    "upgrade_skip_setup", "upgrade_keep",
+                    "upgrade_rollback",
                     "desktop_step", "desktop_plan"):
             self._say(self.name, "Working on it…", mood="think")
             self.mood, self.mood_until = "think", time.time() + 900
@@ -1084,8 +1099,17 @@ class ZiggyWindow:
                     # resident engines must free their VRAM first.
                     for client in _GPU_VOICE_CLIENTS.values():
                         client.stop()
-                result = execute_action(action, self.brain.memory,
-                                        embedder=self.brain.embedder)
+                result = execute_action(
+                    action, self.brain.memory,
+                    embedder=self.brain.embedder,
+                    upgrade_loop=self.brain.upgrade_loop())
+                if kind in ("upgrade_clone", "upgrade_install",
+                        "upgrade_skip_setup", "upgrade_keep",
+                        "upgrade_rollback"):
+                    # Rollback may have restored config/state
+                    # files; reload in-memory copies so they
+                    # can't overwrite the restore.
+                    self.brain.refresh_state()
                 if result is not None and result.mood == "happy":
                     if kind == "install_qwen_voice":
                         _reset_voice_client("qwen")

@@ -298,3 +298,32 @@ exact. "check-in status" shows baselines and anything waiting,
 "check now" polls immediately on request. Network checks run
 only on the app tick, at most every 30 minutes per source, public
 pages only. Full detail: `docs/proactive-checkins.md`.
+
+### v5.2.0: self-improvement loop — one upgrade, gated at every stage
+
+Say **"propose an upgrade"** and Nova proposes ONE upgrade from her
+self-enhancement shortlist (searching GitHub across her stack first
+if she needs to; anything already kept/rejected/rolled back is
+skipped, and a tool-library match lands in her tools folder). Then
+nothing happens without Cat at each stage, and each stage takes two
+explicit yeses — the typed command plus the confirm dialog:
+**"approve upgrade"** clones it (cloned code never runs; she reads
+the README and presents its setup steps), **"run setup"** (or
+"run setup step N", or "skip setup" for clone-only) backs up her
+config/state, runs her test gate, runs only allow-listed documented
+steps — pip into a `.nova-venv` inside the clone, npm with
+`--ignore-scripts`, venv creation, submodule fetch; make/cargo/
+docker/curl/scripts/global installs are listed as manual steps she
+will not run — then tests again. A failing post-install gate
+auto-restores her config backup and offers rollback; **"keep
+upgrade"** / **"rollback upgrade"** finishes it, rollback removing
+only what the upgrade created (a pre-existing clone stays) and
+restoring the backup. **"upgrade status"** / **"upgrade journal"**
+show the stage and the persisted proposal log
+(`upgrade_proposals.jsonl`). Number picks and the tool library are
+unchanged. Honest limits: a venv is isolation, not an OS sandbox
+(a confirmed pip install can run package build code), the default
+gate is an import/state smoke test (`"upgrade_run_unit_tests": true`
+in config also runs her unit suite), and the loop installs an
+upgrade alongside her — wiring it into her brain stays a deliberate
+code change. Full detail: `docs/self-improvement.md`.

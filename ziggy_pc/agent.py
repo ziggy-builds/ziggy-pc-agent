@@ -27,6 +27,7 @@ try:
     from . import desktop_control as dc
     from .memvid_memory import MemvidIndex, install_memvid_venv
     from .proactive import ProactiveCheckins
+    from .self_upgrade import SelfUpgradeLoop
 except ImportError:  # direct script use
     from mind import (ABOUT_CAT_BUDGET, NOTES_BUDGET, Mind,
                       facet_for, in_quiet_hours, next_daily,
@@ -34,9 +35,10 @@ except ImportError:  # direct script use
     import desktop_control as dc
     from memvid_memory import MemvidIndex, install_memvid_venv
     from proactive import ProactiveCheckins
+    from self_upgrade import SelfUpgradeLoop
 
 APP_NAME = "ZiggyPC"
-VERSION = "5.1.0"
+VERSION = "5.2.0"
 
 KNOWN_APPS = {
     "notepad": "notepad.exe", "calculator": "calc.exe", "paint": "mspaint.exe",
@@ -491,7 +493,9 @@ class Brain:
 
     def __init__(self, memory: Memory | None = None, llm=None,
                  llm_code=None, embedder=None, config: dict | None = None,
-                 desktop=None, memvid=None, proactive_fetcher=None):
+                 desktop=None, memvid=None, proactive_fetcher=None,
+                 upgrade_runner=None, upgrade_test_runner=None,
+                 upgrade_git_finder=None):
         self.memory = (memory or Memory()).load()
         self.llm = llm
         self.llm_code = llm_code or llm
@@ -531,6 +535,13 @@ class Brain:
         self.proactive = ProactiveCheckins(
             data_dir(), fetcher=proactive_fetcher,
             config=proactive_cfg)
+        # Self-improvement loop (v5.2.0): one proposed upgrade,
+        # confirm-gated at every stage; runner/test gate/git are
+        # injectable so tests stub git/subprocess. State/journal
+        # live in upgrade_loop.json / upgrade_proposals.jsonl.
+        self._upgrade_runner = upgrade_runner
+        self._upgrade_test_runner = upgrade_test_runner
+        self._upgrade_git_finder = upgrade_git_finder
 
     # -- last Blender build (survives restart, unlike chat history) ------
     def _remember_build(self, desc: str) -> None:
@@ -837,6 +848,243 @@ class Brain:
             "it (I ask first), or “open it” to look.",
             mood="happy")
 
+
+    # -- self-improvement loop (v5.2.0) --------------------------------
+    def upgrade_loop(self) -> SelfUpgradeLoop:
+        return SelfUpgradeLoop(
+            data_dir(), runner=self._upgrade_runner,
+            test_runner=self._upgrade_test_runner,
+            git_finder=self._upgrade_git_finder or find_git,
+            app_root=Path(__file__).resolve().parent.parent,
+            run_unit_tests=bool(self.config.get(
+                "upgrade_run_unit_tests")))
+
+    def refresh_state(self) -> None:
+        """After a rollback restored config/state files, reload the
+        in-memory copies so a later save can't overwrite the
+        restore with stale state."""
+        try:
+            self.memory.load()
+        except Exception:
+            pass
+        self._upgrade_picks = self._load_upgrade_picks()
+        try:
+            self.mind = Mind(data_dir())
+            self.history = self.mind.sessions.tail_messages(16)
+        except Exception:
+            pass
+        try:
+            self.proactive.state = self.proactive._load()
+        except Exception:
+            pass
+
+    def note_upgrade_declined(self, kind: str) -> None:
+        """GUI confirm dialog said no: journal it, stage unchanged."""
+        self.upgrade_loop().note(
+            "confirm_declined", kind.replace("upgrade_", ""))
+        self.journal(f"Upgrade stage declined at confirm: {kind}")
+
+    def _propose_upgrade(self, index: int | None = None) -> Reply:
+        loop = self.upgrade_loop()
+        active = loop.active()
+        if active is not None:
+            return Reply(
+                "I already have an upgrade in flight, so I won't "
+                "propose a second one:\n" + loop.status_text(),
+                mood="think")
+        searched = False
+        if not self._upgrade_picks:
+            search_reply = self._self_upgrade_search()
+            searched = True
+            if not self._upgrade_picks:
+                return search_reply
+        picks = self._upgrade_picks
+        if index is not None:
+            if not 1 <= index <= len(picks):
+                return Reply(
+                    f"My shortlist only has {len(picks)} — "
+                    f"“propose upgrade N” takes 1 to {len(picks)}, "
+                    "or just “propose an upgrade” and I'll choose.",
+                    mood="think")
+            pick = picks[index - 1]
+        else:
+            tried = loop.tried_repos()
+            fresh = [p for p in picks
+                     if str(p.get("name", "")).lower() not in tried]
+            if not fresh:
+                return Reply(
+                    "I've already kept, rejected or rolled back "
+                    "everything on my current shortlist ("
+                    + ", ".join(p["name"] for p in picks)
+                    + "). Say “search again” for fresh candidates, "
+                    "or “propose upgrade N” to retry one anyway.",
+                    mood="think")
+            pick = fresh[0]
+        tool_name = tool_setup = None
+        for name, tool in GITHUB_TOOLS.items():
+            if tool["repo"].lower() == str(pick["name"]).lower():
+                tool_name, tool_setup = name, tool["setup"]
+                break
+        result = loop.propose(pick, tool_name=tool_name,
+                              tool_setup=tool_setup)
+        if result["ok"]:
+            self.journal(f"Proposed upgrade: {pick['name']}")
+        prefix = ("Searched GitHub fresh across my stack first.\n"
+                  if searched and result["ok"] else "")
+        return Reply(prefix + result["text"],
+                     mood="happy" if result["ok"] else "think")
+
+    def _upgrade_loop_route(self, raw: str, t: str) -> Reply | None:
+        """propose/approve/run setup/keep/rollback/status/journal.
+
+        Typed approval only *asks*: every mutating stage returns a
+        confirm action, so the GUI dialog is a second explicit yes
+        and declining it changes nothing.
+        """
+        loop = self.upgrade_loop()
+        m = re.match(r"(?:propose|suggest)(?: an?| one)? upgrade"
+                     r"(?: (\d+))?$", t)
+        if m or t in ("propose an upgrade for yourself",
+                      "what upgrade do you propose",
+                      "propose one upgrade"):
+            return self._propose_upgrade(
+                int(m.group(1)) if m and m.group(1) else None)
+        if t in ("upgrade status", "self upgrade status",
+                 "self-improvement status", "proposal status",
+                 "upgrade proposal"):
+            return Reply(loop.status_text(), mood="idle")
+        if t in ("upgrade journal", "upgrade history",
+                 "proposal journal"):
+            entries = loop.journal_entries(limit=15)
+            if not entries:
+                return Reply("No upgrade proposals journaled yet. "
+                             "Say “propose an upgrade”.",
+                             mood="idle")
+            return Reply(
+                "Proposal journal (upgrade_proposals.jsonl):\n"
+                + "\n".join(
+                    f"• {e.get('at', '')[:16]} "
+                    f"{e.get('repo') or ''} {e.get('event')}"
+                    + (f" — {e['detail']}" if e.get("detail")
+                       else "")
+                    for e in entries), mood="idle")
+        if t in ("approve upgrade", "approve the upgrade",
+                 "approve clone", "approve the clone"):
+            state = loop.load()
+            if not state or state["stage"] not in (
+                    "proposed", "clone_failed"):
+                return Reply(loop._wrong_stage(state, "approve")
+                             ["text"], mood="think")
+            loop.note("clone_approval_requested")
+            return Reply(
+                f"Clone {state['pick']['name']} into "
+                f"{state['clone_dir']}? Cloned code never runs — "
+                "afterwards I show you its README setup steps "
+                "and ask again before any of them run.",
+                mood="think", confirm=True,
+                action={"kind": "upgrade_clone",
+                        "target": state["pick"]["name"],
+                        "label": f"clone upgrade "
+                                 f"{state['pick']['name']}"})
+        if t in ("reject upgrade", "decline upgrade",
+                 "pass on that upgrade", "reject the upgrade"):
+            result = loop.reject()
+            if result["ok"]:
+                self.journal("Rejected upgrade proposal: "
+                             + result["state"]["pick"]["name"])
+            return Reply(result["text"],
+                         mood="idle" if result["ok"] else "think")
+        m = re.match(r"run setup(?: step (\d+))?$", t)
+        if m or t == "approve install":
+            state = loop.load()
+            if not state or state["stage"] not in (
+                    "cloned", "install_failed"):
+                return Reply(loop._wrong_stage(state, "run setup")
+                             ["text"], mood="think")
+            steps = [int(m.group(1))] if m and m.group(1) else None
+            allowed = state["setup"]["allowed"]
+            chosen = ([allowed[steps[0] - 1]]
+                      if steps and 1 <= steps[0] <= len(allowed)
+                      else [s for s in allowed
+                            if not s.get("done")])
+            if steps and not 1 <= steps[0] <= len(allowed):
+                return Reply(
+                    f"Setup only has {len(allowed)} runnable "
+                    f"steps — pick 1 to {len(allowed)}.",
+                    mood="think")
+            if not chosen or all(s.get("done") for s in chosen):
+                return Reply(
+                    "No runnable setup steps left to run.\n"
+                    + loop._setup_text(state), mood="think")
+            loop.note("install_approval_requested",
+                      ", ".join(s["raw"] for s in chosen))
+            return Reply(
+                "Run these allow-listed setup steps for "
+                f"{state['pick']['name']} (no shell; pip into a "
+                ".nova-venv inside the clone, npm with "
+                "--ignore-scripts)? I back up my config first "
+                "and run my test gate before/after:\n"
+                + "\n".join(f"• {s['raw']}" for s in chosen),
+                mood="think", confirm=True,
+                action={"kind": "upgrade_install",
+                        "target": state["pick"]["name"],
+                        "steps": steps,
+                        "label": "run upgrade setup: "
+                                 + ", ".join(s["raw"]
+                                             for s in chosen)})
+        if t in ("skip setup", "no setup", "clone only"):
+            state = loop.load()
+            if not state or state["stage"] not in (
+                    "cloned", "install_failed"):
+                return Reply(loop._wrong_stage(state, "skip setup")
+                             ["text"], mood="think")
+            loop.note("skip_setup_requested")
+            return Reply(
+                f"Keep {state['pick']['name']} clone-only, no "
+                "setup run? I still back up my config and run "
+                "my test gate, then you decide keep/rollback.",
+                mood="think", confirm=True,
+                action={"kind": "upgrade_skip_setup",
+                        "target": state["pick"]["name"],
+                        "label": "skip upgrade setup (clone-only)"})
+        if t in ("keep upgrade", "keep the upgrade"):
+            state = loop.load()
+            if not state or state["stage"] not in (
+                    "awaiting_keep", "baseline_failed"):
+                return Reply(loop._wrong_stage(state, "keep")
+                             ["text"], mood="think")
+            loop.note("keep_requested")
+            return Reply(
+                f"Keep {state['pick']['name']} at "
+                f"{state['clone_dir']}? My pre-install config "
+                "backup stays on disk either way.",
+                mood="think", confirm=True,
+                action={"kind": "upgrade_keep",
+                        "target": state["pick"]["name"],
+                        "label": f"keep upgrade "
+                                 f"{state['pick']['name']}"})
+        if t in ("rollback upgrade", "roll back upgrade",
+                 "rollback the upgrade", "undo upgrade",
+                 "undo the upgrade"):
+            state = loop.load()
+            if not state or state["stage"] in (
+                    "kept", "rolled_back", "rejected"):
+                return Reply(loop._wrong_stage(state, "rollback")
+                             ["text"], mood="think")
+            loop.note("rollback_requested")
+            return Reply(
+                f"Roll back {state['pick']['name']}? I remove "
+                "only what this upgrade created"
+                + (" (the clone existed before, so it stays)"
+                   if state.get("pre_existing_clone") else
+                   f" ({state['clone_dir']})")
+                + " and restore my pre-install config backup.",
+                mood="think", confirm=True,
+                action={"kind": "upgrade_rollback",
+                        "target": state["pick"]["name"],
+                        "label": f"rollback upgrade "
+                                 f"{state['pick']['name']}"})
+        return None
 
     # -- desktop hands (agent-desktop, v4.10) ---------------------------
     def _hands(self):
@@ -1708,6 +1956,7 @@ class Brain:
                 "• “show your soul” / “reset soul” — my editable SOUL.md flavour\n"
                 "• “your opinions”, “change your mind about X to …” — settled, stored opinions\n"
                 "• “jobs”, “remind me daily at 9am to …”, “every 2 hours remind me to …”, “cancel job 1” — scheduled jobs, quiet hours 23:00–08:00\n"
+                "• “propose an upgrade” — I propose ONE upgrade from my shortlist; “approve upgrade” clones it (asks first, cloned code never runs), “run setup” / “run setup step N” runs allow-listed README steps after a config backup + test gate, “keep upgrade” / “rollback upgrade”, “upgrade status” / “upgrade journal”\n"
                 "• “check-in status”, “check-ins off/on”, “check now”, “watch file <path>” — I message first only on real changes (Primal Frontier plays, GalaxyWrites shelf, finished builds, long absence), max 2/day\n"
                 "• 👁 Look button: I describe your screen (local vision)\n"
                 "• “install desktop hands” — real clicks/typing in your apps (asks first, headless by default)\n"
@@ -1813,6 +2062,14 @@ class Brain:
         if t in ("open folder", "open that folder"):
             return Reply("Which one? Search for a file first and I'll offer "
                          "its folder.", mood="think")
+
+        # Self-improvement loop (v5.2.0): propose/approve/setup/
+        # keep/rollback/status. Before number picks and the
+        # self-upgrade search intent so "propose upgrade 2" and
+        # "upgrade status" are never hijacked by either.
+        upgrade_reply = self._upgrade_loop_route(raw, t)
+        if upgrade_reply is not None:
+            return upgrade_reply
 
         # Self-enhancement: real GitHub search over her own stack.
         # Must run before free chat — that fallthrough is what
@@ -2827,8 +3084,36 @@ def execute_desktop_action(action: dict, desktop=None) -> Reply:
     return Reply(f"Unknown desktop action {kind}.", mood="think")
 
 
+def execute_upgrade_action(action: dict, loop=None) -> Reply:
+    """Run one confirmed self-improvement stage (v5.2.0).
+
+    Only ever reached after Cat typed the stage command AND
+    confirmed the GUI dialog; the loop re-checks the stage, so a
+    stale action can't skip a gate.
+    """
+    loop = loop or SelfUpgradeLoop(
+        data_dir(), git_finder=find_git,
+        app_root=Path(__file__).resolve().parent.parent)
+    kind = action.get("kind")
+    if kind == "upgrade_clone":
+        result = loop.clone()
+    elif kind == "upgrade_install":
+        result = loop.install(action.get("steps"))
+    elif kind == "upgrade_skip_setup":
+        result = loop.skip_setup()
+    elif kind == "upgrade_keep":
+        result = loop.keep()
+    elif kind == "upgrade_rollback":
+        result = loop.rollback()
+    else:
+        return Reply(f"Unknown upgrade action {kind}.", mood="think")
+    return Reply(result["text"],
+                 mood="happy" if result["ok"] else "think")
+
+
 def execute_action(action: dict, memory: Memory,
-                   desktop=None, embedder=None) -> Reply | None:
+                   desktop=None, embedder=None,
+                   upgrade_loop=None) -> Reply | None:
     """Run a confirmed action. None = GUI handles it (open/clipboard/timer)."""
     kind = action.get("kind")
     if kind in ("desktop_install", "desktop_step", "desktop_plan"):
@@ -2839,6 +3124,10 @@ def execute_action(action: dict, memory: Memory,
         return git_clone(action["target"], memory)
     if kind == "git_clone_batch":
         return git_clone_batch(list(action["target"]), memory)
+    if kind in ("upgrade_clone", "upgrade_install",
+                "upgrade_skip_setup", "upgrade_keep",
+                "upgrade_rollback"):
+        return execute_upgrade_action(action, loop=upgrade_loop)
     if kind == "git_commit":
         return git_commit(action["message"], action.get("push", False), memory)
     if kind == "blender_freeform":
