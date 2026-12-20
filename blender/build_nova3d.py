@@ -38,6 +38,38 @@ for k, v in [("gender", 1.0), ("age", 0.45), ("muscle", 0.35),
     except Exception as e:
         print("prop", k, e)
 TargetService.reapply_macro_details(h)
+# facial targets toward Nova: oval face, cheekbones, almond eyes,
+# straight smaller nose, fuller lips, slight smile
+LocationService = dyn("mpfb.services.locationservice", "LocationService")
+_troot = LocationService.get_mpfb_data("targets")
+for _cat, _name, _w in [
+        ("head", "head-oval", 0.5),
+        ("cheek", "l-cheek-bones-incr", 0.45),
+        ("cheek", "r-cheek-bones-incr", 0.45),
+        ("cheek", "l-cheek-volume-incr", 0.3),
+        ("cheek", "r-cheek-volume-incr", 0.3),
+        ("chin", "chin-width-decr", 0.3),
+        ("chin", "chin-height-decr", 0.2),
+        ("eyes", "l-eye-scale-incr", 0.35),
+        ("eyes", "r-eye-scale-incr", 0.35),
+        ("eyes", "l-eye-height2-incr", 0.3),
+        ("eyes", "r-eye-height2-incr", 0.3),
+        ("eyebrows", "eyebrows-angle-up", 0.25),
+        ("eyebrows", "eyebrows-trans-down", 0.15),
+        ("nose", "nose-scale-horiz-decr", 0.25),
+        ("nose", "nose-volume-decr", 0.2),
+        ("nose", "nose-nostrils-width-decr", 0.2),
+        ("mouth", "mouth-upperlip-volume-incr", 0.45),
+        ("mouth", "mouth-lowerlip-volume-incr", 0.45),
+        ("mouth", "mouth-scale-horiz-incr", 0.15),
+        ("mouth", "mouth-cupidsbow-incr", 0.3),
+        ("mouth", "mouth-angles-up", 0.25),
+        ("forehead", "forehead-scale-vert-decr", 0.15)]:
+    try:
+        TargetService.load_target(
+            h, os.path.join(_troot, _cat, _name + ".target.gz"), weight=_w)
+    except Exception as e:
+        print("target", _name, e)
 h.name = "Nova"
 rig = HumanService.add_builtin_rig(h, "default")
 rig.name = "NovaRig"
@@ -68,7 +100,7 @@ def mat(name, color, rough=0.6, metallic=0.0, sss=0.0):
     return m
 
 
-SKIN = mat("NovaSkin", (0.55, 0.30, 0.19), 0.55, sss=0.35)
+SKIN = mat("NovaSkin", (0.48, 0.26, 0.16), 0.55, sss=0.35)
 LIPS = mat("NovaLips", (0.26, 0.04, 0.04), 0.45)
 TEE = mat("NovaTee", (0.0015, 0.0015, 0.002), 0.95)
 JEANS = mat("NovaJeans", (0.004, 0.008, 0.035), 0.9)
@@ -78,7 +110,63 @@ PURPLE = mat("NovaStreak", (0.09, 0.012, 0.30), 0.45)
 SILVER = mat("Silver", (0.8, 0.82, 0.85), 0.25, metallic=1.0)
 GOLD = mat("Gold", (0.83, 0.62, 0.2), 0.3, metallic=1.0)
 WHITE = mat("EyeWhite", (0.95, 0.94, 0.92), 0.25)
-IRIS = mat("Iris", (0.16, 0.09, 0.05), 0.2)
+IRIS = mat("Iris", (0.23, 0.11, 0.04), 0.2)
+
+
+# project Nova's portrait onto the face (aligned texture baked from
+# nova_idle.png: freckles, brows, makeup, lip colour)
+def _face_projection(material):
+    nt = material.node_tree
+    bsdf = nt.nodes["Principled BSDF"]
+    base = tuple(bsdf.inputs["Base Color"].default_value)
+    tc = nt.nodes.new("ShaderNodeTexCoord")
+    sep = nt.nodes.new("ShaderNodeSeparateXYZ")
+    nt.links.new(tc.outputs["Object"], sep.inputs["Vector"])
+
+    def math(op, a=None, b=None):
+        n = nt.nodes.new("ShaderNodeMath")
+        n.operation = op
+        if a is not None:
+            if hasattr(a, "name"):
+                nt.links.new(a, n.inputs[0])
+            else:
+                n.inputs[0].default_value = a
+        if b is not None:
+            n.inputs[1].default_value = b
+        return n.outputs[0]
+
+    u = math('DIVIDE', math('ADD', sep.outputs["X"], 0.068), 0.16)
+    v = math('DIVIDE', math('SUBTRACT', sep.outputs["Z"], 1.395), 0.24)
+    comb = nt.nodes.new("ShaderNodeCombineXYZ")
+    nt.links.new(u, comb.inputs["X"])
+    nt.links.new(v, comb.inputs["Y"])
+    tex = nt.nodes.new("ShaderNodeTexImage")
+    tex.image = bpy.data.images.load(
+        os.path.join(OUT, "nova_face_texture.png"))
+    tex.extension = 'CLIP'
+    nt.links.new(comb.outputs["Vector"], tex.inputs["Vector"])
+    geo = nt.nodes.new("ShaderNodeNewGeometry")
+    nsep = nt.nodes.new("ShaderNodeSeparateXYZ")
+    nt.links.new(geo.outputs["Normal"], nsep.inputs["Vector"])
+    mr = nt.nodes.new("ShaderNodeMapRange")
+    mr.inputs["From Min"].default_value = -0.10
+    mr.inputs["From Max"].default_value = -0.55
+    mr.inputs["To Min"].default_value = 0.0
+    mr.inputs["To Max"].default_value = 1.0
+    nt.links.new(nsep.outputs["Y"], mr.inputs["Value"])
+    fac = math('MULTIPLY', tex.outputs["Alpha"], 1.0)
+    mul = nt.nodes.new("ShaderNodeMath")
+    mul.operation = 'MULTIPLY'
+    nt.links.new(fac, mul.inputs[0])
+    nt.links.new(mr.outputs["Result"], mul.inputs[1])
+    mix = nt.nodes.new("ShaderNodeMixRGB")
+    mix.inputs["Color1"].default_value = base
+    nt.links.new(mul.outputs[0], mix.inputs["Fac"])
+    nt.links.new(tex.outputs["Color"], mix.inputs["Color2"])
+    nt.links.new(mix.outputs["Color"], bsdf.inputs["Base Color"])
+
+
+_face_projection(SKIN)
 
 for m in (SKIN, LIPS, TEE, JEANS, SHOES):
     h.data.materials.append(m)
@@ -129,24 +217,11 @@ def add_sphere(name, loc, scale, material):
     return o
 
 
-# eyes + brows
+# eyeballs flush in sockets; portrait texture carries iris/brows
 for side, gname in (("L", "helper-l-eye"), ("R", "helper-r-eye")):
     c, _ = group_center(h, gname)
-    eye = add_sphere(f"Eye{side}", (c.x, c.y - 0.002, c.z),
-                     (0.0135, 0.0135, 0.0135), WHITE)
-    add_sphere(f"Iris{side}", (c.x, c.y - 0.010, c.z),
-               (0.0055, 0.0035, 0.0055), IRIS)
-    # brow: thin angled capsule
-    bpy.ops.mesh.primitive_cube_add(
-        location=(c.x, c.y - 0.018, c.z + 0.032))
-    brow = bpy.context.active_object
-    brow.name = f"Brow{side}"
-    brow.dimensions = (0.026, 0.004, 0.004)
-    brow.rotation_euler = (0.25, 0, -0.12 if side == "L" else 0.12)
-    bpy.ops.object.transform_apply(scale=True)
-    bev = brow.modifiers.new("bev", 'BEVEL')
-    bev.width = 0.003
-    brow.data.materials.append(HAIR)
+    add_sphere(f"Eye{side}", (c.x, c.y - 0.002, c.z),
+               (0.0135, 0.0135, 0.0135), WHITE)
 
 # ---------------------------------------------------------------- hair
 # scalp as ellipsoid over the skull (helper-hair is a long volume,
@@ -395,7 +470,8 @@ def shoot(name, loc, target, lens=55):
 
 
 shoot("nova_3d_portrait.png", (0.35, -1.05, 1.58), (0, -0.05, 1.47), 60)
-shoot("nova_3d_full.png", (0.7, -3.1, 1.15), (0, 0, 0.85), 50)
+if not os.environ.get("NOVA_PORTRAIT_ONLY"):
+    shoot("nova_3d_full.png", (0.7, -3.1, 1.15), (0, 0, 0.85), 50)
 
 bpy.ops.wm.save_as_mainfile(filepath=os.path.join(OUT, "nova_3d.blend"))
 # GLB export (hair curves convert automatically)
