@@ -1036,7 +1036,7 @@ class ZiggyWindow:
                     "blender_freeform", "self_update", "tool_install",
                     "render_anim", "create_repo", "github_login", "upgrade_brain", "hunyuan", "install_voice",
                     "install_expressive_voice", "install_qwen_voice",
-                    "desktop_install",
+                    "install_memvid", "desktop_install",
                     "desktop_step", "desktop_plan"):
             self._say(self.name, "Working on it…", mood="think")
             self.mood, self.mood_until = "think", time.time() + 900
@@ -1048,12 +1048,15 @@ class ZiggyWindow:
                     # resident engines must free their VRAM first.
                     for client in _GPU_VOICE_CLIENTS.values():
                         client.stop()
-                result = execute_action(action, self.brain.memory)
+                result = execute_action(action, self.brain.memory,
+                                        embedder=self.brain.embedder)
                 if result is not None and result.mood == "happy":
                     if kind == "install_qwen_voice":
                         _reset_voice_client("qwen")
                     elif kind == "install_expressive_voice":
                         _reset_voice_client("chatterbox")
+                    elif kind == "install_memvid":
+                        self.brain.reset_memvid()
                 self.brain.journal(f"Ran: {action.get('label', kind)}")
                 if result is not None:
                     self.root.after(0, lambda: self._deliver(result))

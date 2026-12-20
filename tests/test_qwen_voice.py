@@ -378,7 +378,7 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(reply.text, "stubbed")
 
     def test_version_and_ref_text(self):
-        self.assertEqual(A.VERSION, "4.11.0")
+        self.assertEqual(A.VERSION, "4.12.0")
         words = len(A.QWEN_REF_TEXT.split())
         self.assertTrue(60 <= words <= 85, words)  # ~25-30 s spoken
         self.assertIn("?", A.QWEN_REF_TEXT)

@@ -23,12 +23,14 @@ from pathlib import Path
 try:
     from .mind import Mind, facet_for
     from . import desktop_control as dc
+    from .memvid_memory import MemvidIndex, install_memvid_venv
 except ImportError:  # direct script use
     from mind import Mind, facet_for
     import desktop_control as dc
+    from memvid_memory import MemvidIndex, install_memvid_venv
 
 APP_NAME = "ZiggyPC"
-VERSION = "4.11.0"
+VERSION = "4.12.0"
 
 KNOWN_APPS = {
     "notepad": "notepad.exe", "calculator": "calc.exe", "paint": "mspaint.exe",
@@ -483,7 +485,7 @@ class Brain:
 
     def __init__(self, memory: Memory | None = None, llm=None,
                  llm_code=None, embedder=None, config: dict | None = None,
-                 desktop=None):
+                 desktop=None, memvid=None):
         self.memory = (memory or Memory()).load()
         self.llm = llm
         self.llm_code = llm_code or llm
@@ -502,6 +504,11 @@ class Brain:
         self._desktop = desktop
         self._desktop_injected = desktop is not None
         self._desktop_pending: dict | None = None
+        # Memvid derived index (optional, v4.12.0): injected in
+        # tests, else built lazily next to memory.json. The JSON
+        # stays the source of truth; absent SDK = cosine fallback.
+        self._memvid = memvid
+        self._memvid_injected = memvid is not None
 
     # -- last Blender build (survives restart, unlike chat history) ------
     def _remember_build(self, desc: str) -> None:
@@ -532,6 +539,72 @@ class Brain:
                 fh.write(f"- {stamp} {event}\n")
         except Exception:
             pass
+        # Incremental journal ingestion (label 'journal'); a no-op
+        # until memvid is installed, never blocks the journal write.
+        try:
+            index = self._memvid_index()
+            if index.available() and index.path.exists():
+                index.add_journal(event, date=time.strftime("%Y-%m-%d"),
+                                  stamp=stamp)
+        except Exception:
+            pass
+
+    # -- memvid long-term memory (optional derived index) ----------------
+    def _memvid_index(self) -> MemvidIndex:
+        if self._memvid is None:
+            self._memvid = MemvidIndex(
+                self.memory.path.parent, tools_base=data_dir())
+        self._memvid.embedder = self.embedder
+        return self._memvid
+
+    def reset_memvid(self) -> None:
+        """After 'install memvid': forget the cached absence."""
+        if self._memvid is not None and not self._memvid_injected:
+            self._memvid.reset()
+
+    def _memvid_ensure(self) -> MemvidIndex | None:
+        """Index if available + current (migrates on first use)."""
+        try:
+            index = self._memvid_index()
+            if not index.available():
+                return None
+            if index.ensure_current(self.memory.notes,
+                                    data_dir() / "journal"):
+                self.memory.save()  # persist any re-embeddings
+            return index
+        except Exception:
+            return None
+
+    def _memvid_rebuild_reply(self) -> Reply:
+        index = self._memvid_index()
+        if not index.available():
+            return Reply(
+                "Memvid isn't installed yet, so there's no index to "
+                "rebuild — recall is scanning memory.json directly, "
+                "which works fine. Say “install memvid” for the "
+                "hybrid index (memvid-sdk 2.0.160, ~7.5 MB wheel, "
+                "own venv, offline, no API key).", mood="think")
+        try:
+            result = index.rebuild(self.memory.notes,
+                                   data_dir() / "journal")
+            self.memory.save()
+        except Exception as exc:
+            return Reply(
+                f"Memory index rebuild failed ({exc}). Nothing lost: "
+                "memory.json is the source of truth and recall "
+                "falls back to scanning it. Tell Ziggy that message.",
+                mood="think")
+        text = (f"Memory index rebuilt: {result['notes']} notes + "
+                f"{result['journal']} journal lines into memory.mv2 "
+                f"({result['frame_count']} frames, "
+                f"{result['size_bytes'] / (1024 * 1024):.2f} MB of "
+                "the 50 MB free cap)"
+                + (f"; re-embedded {result['reembedded']} notes via "
+                   "Ollama" if result["reembedded"] else "")
+                + ". memory.json stays the source of truth.")
+        if result.get("warning"):
+            text += "\n" + result["warning"]
+        return Reply(text, mood="happy")
 
     # -- self-enhancement GitHub search ----------------------------------
     def _self_upgrade_search(self) -> Reply:
@@ -1082,6 +1155,7 @@ class Brain:
                 "• Mic button: talk to me, I talk back\n"
                 "• “build in blender: a swamp with dead trees” (free-form)\n"
                 "• “recall raptor”, “journal”, “check for updates”\n"
+                "• “install memvid” — hybrid long-term memory index (asks first); “memory status”, “rebuild memory index”\n"
                 "• “mood”, “drives”, “what are you thinking” — my inner life\n"
                 "• 👁 Look button: I describe your screen (local vision)\n"
                 "• “install desktop hands” — real clicks/typing in your apps (asks first, headless by default)\n"
@@ -1129,6 +1203,16 @@ class Brain:
                     pass
             self.memory.notes.append(entry)
             self.memory.save()
+            # JSON first (source of truth), then the derived index:
+            # put_many single + seal. Any memvid failure is silent —
+            # the note is already saved and recall falls back.
+            index = self._memvid_ensure()
+            if index is not None:
+                try:
+                    index.add_note(entry, self.memory.notes)
+                    self.memory.save()
+                except Exception:
+                    pass
             self.journal(f"Remembered: {note}")
             return Reply(f"Saved to my memory on this PC: “{note}”",
                          mood="happy")
@@ -1141,6 +1225,16 @@ class Brain:
         if t in ("forget everything", "clear memory"):
             self.memory.notes.clear()
             self.memory.save()
+            # JSON is authoritative; the derived index is rebuilt
+            # from it (journal lines remain — they're the diary,
+            # not the notes) so forgotten notes can't resurface.
+            index = self._memvid_index()
+            if index.available():
+                try:
+                    index.rebuild(self.memory.notes,
+                                  data_dir() / "journal")
+                except Exception:
+                    index.reset()
             return Reply("Memory cleared.", mood="sleep")
 
         m = re.match(r"(?:find|search)(?: for)? files?(?: called| named)? (.+)", t)
@@ -1521,17 +1615,61 @@ class Brain:
                                  "target": str(script),
                                  "label": desc[:60]})
 
+        # Memvid commands (before recall/'what do you remember').
+        if t in ("install memvid", "memvid", "install memory index",
+                 "long term memory", "long-term memory"):
+            return Reply(
+                "Install memvid long-term memory? It adds a hybrid "
+                "search index (BM25 + vector) over my notes and "
+                "journal, so “recall …” finds meaning and exact "
+                "words together. Honest details: memvid-sdk 2.0.160 "
+                "— core is Apache-2.0, but the Python bindings ship "
+                "closed as a compiled wheel (~7.5 MB on Windows) "
+                "into my own venv (Python 3.11 via uv, like the "
+                "voices; roughly 40 MB on disk with the venv). It "
+                "runs fully offline (MEMVID_OFFLINE=1, no API key, "
+                "no cloud): embeddings stay local via Ollama "
+                "nomic-embed-text because memvid's own local "
+                "embedder doesn't work on Windows. Free tier caps "
+                "the index file at 50 MB — years of notes fit, and "
+                "I'll warn as it fills; memory.json stays the "
+                "source of truth either way, and recall falls back "
+                "to scanning it if memvid ever hiccups.",
+                mood="happy", confirm=True,
+                action={"kind": "install_memvid",
+                        "label": "Install memvid memory"})
+        if t in ("memory status", "memvid status", "memory engine"):
+            return Reply(self._memvid_index().status(
+                len(self.memory.notes)), mood="idle")
+        if t in ("rebuild memory index", "rebuild memvid",
+                 "reindex memory", "memory rebuild"):
+            return self._memvid_rebuild_reply()
+
         m = re.match(r"(?:recall|what did we decide about|"
                      r"what do you know about) (.+)", t)
         if m:
             query = raw[m.start(1):].strip(" ?")
-            scored = []
             qvec = None
             if self.embedder is not None:
                 try:
                     qvec = self.embedder(query)
                 except Exception:
                     qvec = None
+            # Hybrid memvid find when installed; ANY failure or an
+            # empty result falls through to the JSON cosine scan.
+            index = self._memvid_ensure()
+            if index is not None:
+                try:
+                    hits = index.find(query, query_embedding=qvec,
+                                      k=4)
+                except Exception:
+                    hits = []
+                if hits:
+                    return Reply(
+                        "From my memory:\n" + "\n".join(
+                            f"• {h['text']}" for h in hits),
+                        mood="happy")
+            scored = []
             for note in self.memory.notes:
                 if qvec and note.get("embedding"):
                     score = cosine(qvec, note["embedding"])
@@ -2097,7 +2235,7 @@ def execute_desktop_action(action: dict, desktop=None) -> Reply:
 
 
 def execute_action(action: dict, memory: Memory,
-                   desktop=None) -> Reply | None:
+                   desktop=None, embedder=None) -> Reply | None:
     """Run a confirmed action. None = GUI handles it (open/clipboard/timer)."""
     kind = action.get("kind")
     if kind in ("desktop_install", "desktop_step", "desktop_plan"):
@@ -2124,6 +2262,8 @@ def execute_action(action: dict, memory: Memory,
         return install_expressive_voice()
     if kind == "install_qwen_voice":
         return install_qwen_voice()
+    if kind == "install_memvid":
+        return install_memvid(memory, embedder=embedder)
     if kind == "github_login":
         return github_device_login()
     if kind == "create_repo":
@@ -3331,3 +3471,44 @@ def install_qwen_voice() -> Reply:
                  "time on your card, so longer replies may pause "
                  "between sentences; if it hiccups I fall back to "
                  "Chatterbox, then Kokoro.", mood="happy")
+
+
+def install_memvid(memory: Memory, embedder=None) -> Reply:
+    """Memvid index in its own venv; downloads only on Cat's confirm.
+
+    Re-running repairs: the pinned SDK is reinstalled and the index
+    rebuilt from memory.json + journal. Installing never touches
+    the JSON except to persist re-embeddings of notes that lacked
+    one. Recall keeps its cosine fallback whatever happens here.
+    """
+    try:
+        install_memvid_venv(data_dir(), _find_uv)
+    except Exception as exc:
+        return Reply(f"Memvid install failed ({exc}). Nothing lost: "
+                     "memory.json is untouched and recall still "
+                     "scans it directly. Tell Ziggy that message.",
+                     mood="think")
+    index = MemvidIndex(memory.path.parent, tools_base=data_dir(),
+                        embedder=embedder)
+    try:
+        result = index.rebuild(memory.notes, data_dir() / "journal")
+        memory.save()
+    except Exception as exc:
+        return Reply("Memvid installed, but indexing my existing "
+                     f"notes failed ({exc}). Recall still scans "
+                     "memory.json; say “rebuild memory index” to "
+                     "retry, and tell Ziggy that message.",
+                     mood="think")
+    finally:
+        index.close()
+    text = (f"Long-term memory ready: indexed {result['notes']} "
+            f"notes + {result['journal']} journal lines into "
+            f"memory.mv2 ({result['size_bytes'] / (1024 * 1024):.2f} "
+            "MB of the 50 MB free cap). “recall …” is hybrid now — "
+            "exact words plus meaning, embeddings local via Ollama, "
+            "fully offline, no API key. memory.json stays the "
+            "source of truth; “memory status” shows the engine, "
+            "“rebuild memory index” repairs.")
+    if result.get("warning"):
+        text += "\n" + result["warning"]
+    return Reply(text, mood="happy")

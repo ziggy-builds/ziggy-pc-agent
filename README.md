@@ -229,3 +229,22 @@ auto` stays Chatterbox-first and never loads Qwen until Cat's
 verdict; `voice status` shows both engines' state and last errors.
 Re-running "install qwen voice" repairs. Full detail:
 `docs/qwen-voice.md`.
+
+### v4.12.0: memvid long-term memory — hybrid recall, JSON stays truth
+
+Say **"install memvid"** and, after your confirm, Nova adds a
+memvid search index (`memory.mv2` in `Documents\ZiggyPC`) over her
+notes and journal: "recall …" becomes hybrid — exact words (BM25)
+plus meaning (vector) — instead of scanning `memory.json` alone.
+**`memory.json` stays the source of truth**; the `.mv2` is a
+derived index you can delete and rebuild ("rebuild memory index",
+"memory status" shows engine/counts/size). Honest details up
+front: memvid-sdk 2.0.160's core is Apache-2.0 but its Python
+bindings ship closed as a compiled wheel (~7.5 MB on Windows, own
+venv like the voices), its local embedder doesn't work on Windows
+so embeddings stay local via Ollama `nomic-embed-text`, it runs
+fully offline with no API key, and the free tier caps the index
+file at 50 MB — Nova warns as it fills (year shards are the fix;
+your JSON has no cap). If memvid is absent or ever hiccups, recall
+falls back to the old JSON scan unchanged. Full detail:
+`docs/memvid-memory.md`.
