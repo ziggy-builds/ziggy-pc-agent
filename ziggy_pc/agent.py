@@ -1656,7 +1656,7 @@ def hunyuan_rebuild() -> Reply:
         # input image ships with the agent assets
         src = (Path(__file__).resolve().parent.parent / "assets"
                / "nova_hunyuan_input.png")
-        dst = comfy / "input" / "nova_fullbody_ref.png"
+        dst = comfy / "input" / "nova_hunyuan_input.png"
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(src, dst)
         # run ComfyUI headless, submit workflow, poll history
