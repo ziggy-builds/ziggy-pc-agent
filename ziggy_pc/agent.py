@@ -17,20 +17,24 @@ import time
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 try:
-    from .mind import Mind, facet_for
+    from .mind import (ABOUT_CAT_BUDGET, NOTES_BUDGET, Mind,
+                       facet_for, in_quiet_hours, next_daily,
+                       parse_clock, tokens)
     from . import desktop_control as dc
     from .memvid_memory import MemvidIndex, install_memvid_venv
 except ImportError:  # direct script use
-    from mind import Mind, facet_for
+    from mind import (ABOUT_CAT_BUDGET, NOTES_BUDGET, Mind,
+                      facet_for, in_quiet_hours, next_daily,
+                      parse_clock, tokens)
     import desktop_control as dc
     from memvid_memory import MemvidIndex, install_memvid_venv
 
 APP_NAME = "ZiggyPC"
-VERSION = "4.12.0"
+VERSION = "5.0.0"
 
 KNOWN_APPS = {
     "notepad": "notepad.exe", "calculator": "calc.exe", "paint": "mspaint.exe",
@@ -492,7 +496,11 @@ class Brain:
         self.embedder = embedder
         self.config = config or {}
         self.mind = Mind(data_dir())
-        self.history: list[dict] = []
+        # Persistent sessions (v5): restore the tail so a restart
+        # resumes the conversation instead of amnesia.
+        self.history: list[dict] = \
+            self.mind.sessions.tail_messages(16)
+        self._pending_personality: dict | None = None
         self.attached: str = ""
         # Last self-upgrade shortlist; persisted so number picks
         # still resolve after a restart/update.
@@ -1049,6 +1057,14 @@ class Brain:
 
     # -- main ---------------------------------------------------------------
     def attach(self, path: str) -> Reply:
+        reply = self._attach_inner(path)
+        self.mind.touch(f"[sent {Path(path).name}]")
+        self.mind.sessions.append("user",
+                                  f"[sent {Path(path).name}]")
+        self.mind.sessions.append("assistant", reply.text)
+        return reply
+
+    def _attach_inner(self, path: str) -> Reply:
         """Read a file Cat sent: text/code directly, photos via vision."""
         f = Path(path)
         if not f.exists():
@@ -1112,6 +1128,418 @@ class Brain:
                      + " / ".join(preview)[:200]
                      + " — ask me anything about it.", mood="happy")
 
+
+    # -- personality / memory injection / jobs (v5, hermes patterns) ----
+    @staticmethod
+    def _is_about_cat(text: str) -> bool:
+        return bool(re.search(
+            r"\bcat\b|\bmy\b|\bi (?:like|love|hate|prefer|am|live|"
+            r"work|want|need)\b", text.lower()))
+
+    def _note_score(self, query: str, note: dict, qvec) -> float:
+        if qvec and note.get("embedding"):
+            return cosine(qvec, note["embedding"])
+        qt, nt = tokens(query), tokens(note.get("text", ""))
+        return len(qt & nt) / max(len(qt), 1) if qt else 0.0
+
+    def _memory_sections(self, query: str):
+        """Relevance-scored memory within bounded budgets.
+
+        Returns (prompt_text, stats). Notes pool <= NOTES_BUDGET
+        chars, about-Cat pool (facts + about-Cat notes) <=
+        ABOUT_CAT_BUDGET; headers count against each budget.
+        Relevant notes first (embeddings when present, else
+        keywords), then most recent fill the remaining room —
+        the hermes bounded-MEMORY/USER pattern, native.
+        """
+        qvec = None
+        if self.embedder is not None:
+            try:
+                qvec = self.embedder(query)
+            except Exception:
+                qvec = None
+        about_notes, general = [], []
+        for i, note in enumerate(self.memory.notes):
+            pool = about_notes if self._is_about_cat(
+                note.get("text", "")) else general
+            pool.append((self._note_score(query, note, qvec), i,
+                         note.get("text", "")))
+        facts = [f"{k}: {v}" for k, v in self.memory.facts.items()
+                 if k != "last_repo" and not k.startswith("_")]
+        about_pool = [(self._note_score(query, {"text": f}, qvec),
+                       10_000 + i, f) for i, f in enumerate(facts)] \
+            + about_notes
+
+        def fill(pool, header, budget):
+            ordered = sorted(pool, key=lambda x: (
+                x[0] > 0.05, x[0], x[1]), reverse=True)
+            lines, used = [], len(header)
+            for _score, _i, text in ordered:
+                line = f"- {text}"
+                if used + len(line) + 1 > budget:
+                    room = budget - used - 1
+                    if room > 80 and not lines:
+                        line = line[:room - 1] + "…"
+                    else:
+                        continue
+                lines.append(line)
+                used += len(line) + 1
+            return (header + "\n" + "\n".join(lines)) if lines \
+                else "", used if lines else 0
+
+        about_text, about_used = fill(
+            about_pool, "About Cat (from memory):",
+            ABOUT_CAT_BUDGET)
+        notes_text, notes_used = fill(
+            general, "Relevant memory notes:", NOTES_BUDGET)
+        stats = {
+            "notes_stored": sum(len(t) for _, _, t in general),
+            "about_stored": sum(len(t) for _, _, t in about_pool),
+            "notes_used": notes_used, "about_used": about_used,
+            "notes_count": len(general),
+            "about_count": len(about_pool)}
+        text = "".join(f"\n{part}" for part in
+                       (about_text, notes_text) if part)
+        return text, stats
+
+    def memory_capacity(self) -> str:
+        _text, st = self._memory_sections("")
+        lines = [
+            f"Prompt memory budget: notes {st['notes_stored']}/"
+            f"{NOTES_BUDGET} chars stored ({st['notes_count']} "
+            f"notes; {st['notes_used']} injected, relevance-first), "
+            f"about Cat {st['about_stored']}/{ABOUT_CAT_BUDGET} "
+            f"chars ({st['about_count']} entries; "
+            f"{st['about_used']} injected)."]
+        if st["notes_stored"] > NOTES_BUDGET or \
+                st["about_stored"] > ABOUT_CAT_BUDGET:
+            lines.append(
+                "Over budget: nothing is deleted — only the most "
+                "relevant slice rides into each chat prompt.")
+        return "\n".join(lines)
+
+    def _system_prompt(self, raw: str, facet: str) -> str:
+        """Order: core rules -> SOUL.md -> facet -> inner state
+        (bond/mood) -> bounded memory -> settled opinions."""
+        persona = self.config.get("skin", "nova")
+        core = PERSONAS.get(persona, PERSONAS["nova"])
+        memory_text, _stats = self._memory_sections(raw)
+        return (core + self.mind.soul_prompt()
+                + self.mind.prompt_suffix(facet)
+                + memory_text
+                + self.mind.opinions.prompt(raw))
+
+    def greeting(self) -> str:
+        name = "Ziggy" if self.config.get("skin") == "ziggy" \
+            else "Nova"
+        return self.mind.greeting(name)
+
+    def idle_thought(self) -> str:
+        tail: list[str] = []
+        folder = data_dir() / "journal"
+        try:
+            for day in sorted(folder.glob("*.md"))[-2:]:
+                tail += day.read_text(
+                    encoding="utf-8").splitlines()[-20:]
+        except Exception:
+            pass
+        return self.mind.idle_thought(tail)
+
+    def appraise_result(self, kind: str, result) -> None:
+        """Build/tool outcomes feed valence/arousal mood."""
+        if result is None:
+            return
+        text = (getattr(result, "text", "") or "").lower()
+        failed = any(w in text for w in
+                     ("failed", "error", "rejected", "couldn't",
+                      "could not"))
+        build = kind in ("blender_build", "blender_freeform",
+                         "render_anim", "hunyuan")
+        if failed:
+            self.mind.appraise("build_fail" if build
+                               else "tool_fail")
+        elif getattr(result, "mood", "") == "happy":
+            self.mind.appraise("build_success" if build
+                               else "tool_success")
+
+    def _extra_recall(self, query: str, exclude=()) -> list[str]:
+        """Journal + session-log hits (simple scan, deduped)."""
+        qt = tokens(query)
+        hits: list[str] = []
+        if qt:
+            scored = []
+            folder = data_dir() / "journal"
+            try:
+                for day in sorted(folder.glob("*.md")):
+                    for line in day.read_text(
+                            encoding="utf-8").splitlines():
+                        clean = re.sub(r"^-\s*\d{2}:\d{2}\s*", "",
+                                       line.strip())
+                        if not clean or clean.startswith(
+                                ("Remembered:", "Idle thought:")):
+                            continue
+                        overlap = len(qt & tokens(clean))
+                        if overlap:
+                            scored.append((overlap, day.name,
+                                           clean))
+            except Exception:
+                pass
+            scored.sort(key=lambda s: -s[0])
+            for _o, _day, clean in scored[:4]:
+                hits.append(f"(journal) {clean}")
+        for text in self.mind.sessions.search(query, k=4):
+            hits.append(f"(session) {text}")
+        seen = {h.lower() for h in exclude}
+        out = []
+        for hit in hits:
+            body = re.sub(r"^\((?:journal|session)\) ", "",
+                          hit).lower()
+            if body in seen or any(body in s or s in body
+                                   for s in seen if len(s) > 12):
+                continue
+            seen.add(body)
+            out.append(hit)
+            if len(out) >= 4:
+                break
+        return out
+
+    # -- scheduled jobs -------------------------------------------------
+    def tick_jobs(self, now: datetime | None = None) -> list[Reply]:
+        """Idle-tick delivery: due jobs, quiet hours hold, acting
+        jobs ask first. Local delivery only."""
+        now = now or datetime.now()
+        replies: list[Reply] = []
+        for job in self.mind.jobs.due(now):
+            quiet = job.get("quiet_hours") or \
+                self.mind.jobs.quiet_hours
+            if in_quiet_hours(now, quiet):
+                continue          # held, still due after quiet
+            self.mind.jobs.complete(job, now)
+            if job.get("confirm_first"):
+                job["awaiting_confirm"] = True
+                self.mind.jobs.save()
+                replies.append(Reply(
+                    f"⏰ Scheduled job due: {job['name']} — "
+                    f"“{job['prompt']}”. It acts, so I ask first: "
+                    f"say “run job {job['id']}” and I'll do it.",
+                    mood="think"))
+                continue
+            self.journal(f"Job delivered: {job['name']}")
+            if job.get("kind") == "task":
+                result = self._handle(job["prompt"])
+                replies.append(Reply(
+                    f"⏰ Job {job['name']}: {result.text}",
+                    mood=result.mood, action=result.action,
+                    confirm=result.confirm,
+                    preview=result.preview))
+            else:
+                replies.append(Reply(
+                    f"⏰ {job['prompt']}", mood="happy"))
+            self.mind.sessions.append("assistant",
+                                      replies[-1].text)
+        return replies
+
+    def complete_job(self, job_id: str) -> None:
+        """GUI timer fired first: retire the persisted once-job
+        so the idle tick doesn't deliver it twice."""
+        job = self.mind.jobs.get(job_id or "")
+        if job is not None and job.get("enabled"):
+            self.mind.jobs.complete(job)
+
+    def _add_job_reply(self, prompt: str, schedule: dict,
+                       kind: str, when_text: str) -> Reply:
+        name = " ".join(prompt.split()[:5]) or "job"
+        job = self.mind.jobs.add(name, prompt, schedule, kind=kind)
+        self.journal(f"Job scheduled: {name} ({when_text})")
+        return Reply(
+            f"Scheduled ({when_text}): {prompt}. "
+            f"Job {job['id']}, local delivery, quiet hours "
+            f"{job['quiet_hours'].get('start')}–"
+            f"{job['quiet_hours'].get('end')} hold it"
+            + ("; it acts, so I'll ask before running it."
+               if job["confirm_first"] else ".")
+            + " “jobs” lists them.",
+            mood="happy")
+
+    def _personality_route(self, raw: str, t: str) -> Reply | None:
+        """SOUL / opinions / jobs commands; None = not ours."""
+        # Pending confirm (reset soul / change mind) or stance.
+        pending = self._pending_personality
+        if pending:
+            if t in ("no", "nope", "cancel", "never mind",
+                     "forget it", "stop"):
+                self._pending_personality = None
+                return Reply("Okay — leaving it as it is.",
+                             mood="idle")
+            if pending["kind"] == "change_mind_stance":
+                self._pending_personality = {
+                    "kind": "change_mind",
+                    "topic": pending["topic"], "stance": raw.strip()}
+                return Reply(
+                    f"Change my mind about {pending['topic']} to: "
+                    f"“{raw.strip()}”? Say yes and it's stored.",
+                    mood="think")
+            if t in ("yes", "yeah", "yep", "confirm", "do it",
+                     "go ahead", "sure", "yes please"):
+                self._pending_personality = None
+                if pending["kind"] == "reset_soul":
+                    self.mind.reset_soul()
+                    self.journal("SOUL.md reset to default")
+                    return Reply(
+                        "Soul reset to the default flavour. Core "
+                        "rules never lived there anyway.",
+                        mood="happy")
+                item = self.mind.opinions.set_opinion(
+                    pending["topic"], pending["stance"])
+                self.journal(f"Opinion changed: {item['topic']}")
+                return Reply(
+                    f"Fine — argued with myself, updated. On "
+                    f"{item['topic']}: {item['stance']} "
+                    "(stored in opinions.json, 60% settled; "
+                    "convince me further over time.)",
+                    mood="happy")
+            self._pending_personality = None   # fall through
+
+        if t in ("soul", "show your soul", "show soul",
+                 "your soul", "read your soul"):
+            return Reply(
+                "My SOUL.md — editable flavour in "
+                f"{self.mind.soul_path} (core talk rules stay in "
+                "code and outrank it). “reset soul” restores the "
+                "default:\n\n" + self.mind.soul_text(),
+                mood="idle")
+        if t in ("reset soul", "reset your soul"):
+            self._pending_personality = {"kind": "reset_soul"}
+            return Reply(
+                "Reset SOUL.md to the default? Your edits to it "
+                "go. Say yes to confirm, anything else keeps it.",
+                mood="think")
+
+        if t in ("your opinions", "opinions", "what are your "
+                 "opinions", "show opinions"):
+            return Reply(self.mind.opinions.describe(),
+                         mood="happy")
+        m = re.match(r"change your mind about (.+?)(?: to (.+))?$",
+                     t)
+        if m:
+            topic = raw[m.start(1):m.end(1)].strip()
+            existing = self.mind.opinions.find(topic)
+            if not m.group(2):
+                self._pending_personality = {
+                    "kind": "change_mind_stance", "topic": topic}
+                current = (f" Right now: {existing['stance']}"
+                           if existing else
+                           " I don't have a settled one stored.")
+                return Reply(
+                    f"Change my mind about {topic} to what?"
+                    + current + " Tell me the new stance.",
+                    mood="think")
+            stance = raw[m.start(2):].strip()
+            self._pending_personality = {
+                "kind": "change_mind", "topic": topic,
+                "stance": stance}
+            current = (f"Currently: {existing['stance']}\n"
+                       if existing else "")
+            return Reply(
+                current + f"New stance on {topic}: “{stance}”. "
+                "Say yes and I'll store it (60% settled).",
+                mood="think")
+
+        if t in ("jobs", "list jobs", "scheduled jobs",
+                 "my jobs", "reminders", "list reminders"):
+            return Reply(self.mind.jobs.describe(), mood="idle")
+        m = re.match(r"(?:cancel|delete|remove) job (.+)$", t)
+        if m:
+            job = self.mind.jobs.remove(m.group(1).strip())
+            return Reply(
+                f"Cancelled job {job['id']} ({job['name']})."
+                if job else "No job matching that. “jobs” lists "
+                "them.", mood="idle" if job else "think")
+        m = re.match(r"run job (.+)$", t)
+        if m:
+            job = self.mind.jobs.get(m.group(1).strip())
+            if job is None:
+                return Reply("No job matching that. “jobs” lists "
+                             "them.", mood="think")
+            if job["prompt"].lower().startswith("run job"):
+                return Reply("That job points at itself — "
+                             "cancelling that loop before it "
+                             "starts.", mood="think")
+            was_due = job in self.mind.jobs.due()
+            job["awaiting_confirm"] = False
+            if job.get("schedule", {}).get("kind") == "once" \
+                    or was_due:
+                self.mind.jobs.complete(job)
+            else:
+                self.mind.jobs.save()
+            self.journal(f"Job run manually: {job['name']}")
+            if job.get("kind") == "task":
+                return self._handle(job["prompt"])
+            return Reply(f"⏰ {job['prompt']}", mood="happy")
+
+        # Add-job parsers (simple, explicit shapes only).
+        clock = r"([0-9]{1,2}(?::[0-9]{2})? ?(?:am|pm)?)"
+        m = re.match(
+            r"(remind me|schedule a job|schedule job|add a job|"
+            r"add job) (?:every day|daily) at " + clock +
+            r" (?:to )?(.+)$", t)
+        kind = None
+        if m:
+            kind = "reminder" if m.group(1) == "remind me" \
+                else "task"
+            clock_text, prompt = m.group(2), raw[m.start(3):]
+        else:
+            m = re.match(r"(?:every day|daily) at " + clock +
+                         r" (remind me to )?(.+)$", t)
+            if m:
+                kind = "reminder" if m.group(2) else "task"
+                clock_text = m.group(1)
+                prompt = raw[m.start(3):]
+        if m and kind:
+            parsed = parse_clock(clock_text)
+            if parsed:
+                nxt = next_daily(parsed[0], parsed[1])
+                return self._add_job_reply(
+                    prompt.strip(), {
+                        "kind": "daily",
+                        "time": f"{parsed[0]:02d}:{parsed[1]:02d}",
+                        "next_run": nxt.timestamp()},
+                    kind, f"daily at {parsed[0]:02d}:"
+                    f"{parsed[1]:02d}, next "
+                    f"{nxt.strftime('%a %H:%M')}")
+        m = re.match(r"add job:? daily " + clock + r" (.+)$", t)
+        if m and parse_clock(m.group(1)):
+            parsed = parse_clock(m.group(1))
+            nxt = next_daily(parsed[0], parsed[1])
+            return self._add_job_reply(
+                raw[m.start(2):].strip(), {
+                    "kind": "daily",
+                    "time": f"{parsed[0]:02d}:{parsed[1]:02d}",
+                    "next_run": nxt.timestamp()},
+                "task", f"daily at {parsed[0]:02d}:{parsed[1]:02d}")
+        m = re.match(r"(?:remind me )?every (\d+) "
+                     r"(minute|hour)s? (?:remind me to )?(.+)$", t)
+        if m:
+            step = int(m.group(1)) * (60 if m.group(2) == "minute"
+                                      else 3600)
+            return self._add_job_reply(
+                raw[m.start(3):].strip(), {
+                    "kind": "interval", "interval_seconds": step,
+                    "next_run": time.time() + step},
+                "reminder", f"every {m.group(1)} {m.group(2)}s")
+        m = re.match(r"remind me at " + clock + r" (?:to )?(.+)$",
+                     t)
+        if m and parse_clock(m.group(1)):
+            parsed = parse_clock(m.group(1))
+            nxt = next_daily(parsed[0], parsed[1])
+            return self._add_job_reply(
+                raw[m.start(2):].strip(), {
+                    "kind": "once",
+                    "time": f"{parsed[0]:02d}:{parsed[1]:02d}",
+                    "next_run": nxt.timestamp()},
+                "reminder", f"once at {nxt.strftime('%a %H:%M')}")
+        return None
+
     def handle(self, text: str) -> Reply:
         """Route, then guard against repeating the previous reply.
 
@@ -1120,6 +1548,8 @@ class Brain:
         clarified. Identical consecutive replies now get an honest
         acknowledgement instead of a copy-paste.
         """
+        if text.strip():
+            self.mind.touch(text.strip())
         reply = self._handle(text)
         normalized = re.sub(r"\s+", " ", reply.text.strip().lower())
         if normalized and normalized == self._last_reply_text:
@@ -1131,6 +1561,9 @@ class Brain:
             normalized = re.sub(r"\s+", " ",
                                 reply.text.strip().lower())
         self._last_reply_text = normalized
+        if text.strip():
+            self.mind.sessions.append("user", text.strip())
+            self.mind.sessions.append("assistant", reply.text)
         return reply
 
     def _handle(self, text: str) -> Reply:
@@ -1156,7 +1589,10 @@ class Brain:
                 "• “build in blender: a swamp with dead trees” (free-form)\n"
                 "• “recall raptor”, “journal”, “check for updates”\n"
                 "• “install memvid” — hybrid long-term memory index (asks first); “memory status”, “rebuild memory index”\n"
-                "• “mood”, “drives”, “what are you thinking” — my inner life\n"
+                "• “mood”, “drives”, “what are you thinking” — my inner life (bond + mood included)\n"
+                "• “show your soul” / “reset soul” — my editable SOUL.md flavour\n"
+                "• “your opinions”, “change your mind about X to …” — settled, stored opinions\n"
+                "• “jobs”, “remind me daily at 9am to …”, “every 2 hours remind me to …”, “cancel job 1” — scheduled jobs, quiet hours 23:00–08:00\n"
                 "• 👁 Look button: I describe your screen (local vision)\n"
                 "• “install desktop hands” — real clicks/typing in your apps (asks first, headless by default)\n"
                 "• “what's open”, “look at notepad”, “click Save in notepad”, “type hi into Search in chrome”\n"
@@ -1169,9 +1605,13 @@ class Brain:
                 "Install Ollama and I can also just chat and think locally.",
                 mood="happy")
 
-        if t in ("hi", "hello", "hey", "yo", "hello ziggy", "hi ziggy"):
-            return Reply("Hey Cat. I live here now. Say “help” for my tricks, "
-                         "or just tell me what we're building.", mood="happy")
+        if t in ("hi", "hello", "hey", "yo", "hello ziggy", "hi ziggy",
+                 "hi nova", "hello nova", "hey nova"):
+            return Reply(self.greeting(), mood="happy")
+
+        personality_reply = self._personality_route(raw, t)
+        if personality_reply is not None:
+            return personality_reply
 
         desktop_reply = self._desktop_route(raw, t)
         if desktop_reply is not None:
@@ -1225,6 +1665,15 @@ class Brain:
         if t in ("forget everything", "clear memory"):
             self.memory.notes.clear()
             self.memory.save()
+            # Sessions quote notes back; forgetting must purge
+            # them too or recall resurrects what Cat deleted.
+            # (Journal diary lines remain, as before, and their
+            # "Remembered:" echoes are excluded from recall.)
+            self.history = []
+            try:
+                self.mind.sessions.path.unlink(missing_ok=True)
+            except Exception:
+                pass
             # JSON is authoritative; the derived index is rebuilt
             # from it (journal lines remain — they're the diary,
             # not the notes) so forgotten notes can't resurface.
@@ -1235,7 +1684,8 @@ class Brain:
                                   data_dir() / "journal")
                 except Exception:
                     index.reset()
-            return Reply("Memory cleared.", mood="sleep")
+            return Reply("Memory cleared — notes and session log "
+                         "purged.", mood="sleep")
 
         m = re.match(r"(?:find|search)(?: for)? files?(?: called| named)? (.+)", t)
         if m:
@@ -1485,11 +1935,20 @@ class Brain:
                                 "hour": 3600}[unit]
             what = (raw[m.start(3):].strip() if m.group(3)
                     else "timer done")
+            # Persisted as a once-job too: if Nova restarts before
+            # it fires, the idle tick still delivers it (the GUI
+            # timer retires the job when it fires first).
+            job = self.mind.jobs.add(
+                " ".join(what.split()[:5]) or "timer", what,
+                {"kind": "once",
+                 "next_run": time.time() + seconds},
+                kind="reminder")
             return Reply(f"Okay — in {amount} {unit}"
                          f"{'s' if amount != 1 else ''}: {what}",
                          mood="happy",
                          action={"kind": "timer", "seconds": seconds,
-                                 "text": what, "label": "timer"})
+                                 "text": what, "label": "timer",
+                                 "job_id": job["id"]})
 
         m = re.match(r"open project (.+)", t)
         if m:
@@ -1640,7 +2099,8 @@ class Brain:
                         "label": "Install memvid memory"})
         if t in ("memory status", "memvid status", "memory engine"):
             return Reply(self._memvid_index().status(
-                len(self.memory.notes)), mood="idle")
+                len(self.memory.notes)) + "\n"
+                + self.memory_capacity(), mood="idle")
         if t in ("rebuild memory index", "rebuild memvid",
                  "reindex memory", "memory rebuild"):
             return self._memvid_rebuild_reply()
@@ -1665,10 +2125,11 @@ class Brain:
                 except Exception:
                     hits = []
                 if hits:
-                    return Reply(
-                        "From my memory:\n" + "\n".join(
-                            f"• {h['text']}" for h in hits),
-                        mood="happy")
+                    lines = [f"• {h['text']}" for h in hits]
+                    lines += [f"• {h}" for h in self._extra_recall(
+                        query, exclude=[h["text"] for h in hits])]
+                    return Reply("From my memory:\n"
+                                 + "\n".join(lines), mood="happy")
             scored = []
             for note in self.memory.notes:
                 if qvec and note.get("embedding"):
@@ -1680,6 +2141,12 @@ class Brain:
                 scored.append((score, note["text"]))
             scored.sort(reverse=True)
             hits = [text for score, text in scored[:4] if score > 0.25]
+            extra = self._extra_recall(query, exclude=hits)
+            if extra:
+                lines = [f"• {h}" for h in hits] + \
+                    [f"• {h}" for h in extra]
+                return Reply("From my memory:\n" + "\n".join(lines),
+                             mood="happy")
             if not hits:
                 return Reply(f"Nothing in my memory about “{query}” yet. "
                              "Tell me “remember that …” and I'll keep it"
@@ -1930,7 +2397,7 @@ class Brain:
             return Reply(self.mind.describe(), mood="happy")
         if t in ("what are you thinking", "idle thought", "thoughts",
                  "what's on your mind"):
-            thought = self.mind.idle_thought()
+            thought = self.idle_thought()
             self.journal(f"Idle thought: {thought}")
             return Reply(thought, mood="think")
         if t in ("facets", "your facets", "personality"):
@@ -1938,7 +2405,12 @@ class Brain:
                 "Three facets, one Nova: Builder (games/Blender/GitHub), "
                 "Promo (GalaxyWrites host), Companion (just us). I pick "
                 "per message. Right now I feel "
-                f"{self.mind.mood_label()}.", mood="happy")
+                f"{self.mind.mood_label()}; bond with Cat is "
+                f"{self.mind.bond_stage()} ({self.mind.bond:.0%}). "
+                "My flavour lives in editable SOUL.md (“show your "
+                "soul”), my settled opinions in opinions.json "
+                "(“your opinions”) — core talk rules stay in code.",
+                mood="happy")
 
         if t.startswith(("fix it", "try again", "fix that",
                          "it failed", "blender quit")):
@@ -1968,10 +2440,8 @@ class Brain:
 
         # free chat: local LLM if wired, else honest offline fallback
         if self.llm is not None:
-            facet = self.mind.interact(raw)
-            persona = self.config.get("skin", "nova")
-            system = PERSONAS.get(persona, PERSONAS["nova"]) + \
-                self.mind.prompt_suffix(facet)
+            facet = self.mind.interact(raw, _touch=False)
+            system = self._system_prompt(raw, facet)
             if self.attached:
                 system += ("\nCat attached a file; its content:\n"
                            + self.attached[:6000])
@@ -2059,8 +2529,11 @@ PERSONAS = {
              "for expressive laughs/sighs, plus optional Qwen3-TTS "
              "cloning af_nova when Cat picks 'voice engine qwen' "
              "(say 'install qwen voice' first); you have drives, "
-             "Builder/Promo/Companion facets, a journal and "
-             "semantic memory; you build live in Blender, see "
+             "Builder/Promo/Companion facets, a bond with Cat, "
+             "valence/arousal mood, an editable SOUL.md, settled "
+             "opinions, scheduled jobs, persistent sessions, a "
+             "journal and bounded memory injected into every chat; "
+             "you build live in Blender, see "
              "Cat's screen with the Look button, and use GitHub "
              "tools. When Cat talks about enhancing or upgrading "
              "you, talk about THAT stack — your memory, voice, "

@@ -656,29 +656,34 @@ class ZiggyWindow:
                       font=("Segoe UI", 9), relief="flat",
                       padx=8, pady=4).pack(side="left", padx=2)
 
-        self._say(self.name,
-                  "Hey Cat — Nova here. GalaxyWrites' AI-generated host, "
-                  "now the agent living on your PC: Blender builds, "
-                  "GitHub tools, local brain, real memory. Say “help” "
-                  "or “github tools”."
-                  if self.name == "Nova" else
-                  "Hey Cat — I live on this PC now. My body was built in "
-                  "Blender, my memory is a file in your Documents, and "
-                  "I work offline. Say “help”.")
+        # Bond-coloured greeting (stage from drives.json v2);
+        # warm at every stage, never guilt about absence.
+        self._say(self.name, self.brain.greeting())
         threading.Thread(target=self._wire_llm, daemon=True).start()
         self._last_chat = __import__("time").time()
         self.root.after(600_000, self._idle_thought)
+        self.root.after(5_000, self._jobs_tick)
         self._animate()
         self.entry.focus_set()
 
     def _idle_thought(self) -> None:
         import time as _t
         if _t.time() - self._last_chat >= 590:
-            thought = self.brain.mind.idle_thought()
+            thought = self.brain.idle_thought()
             self.brain.journal(f"Idle thought: {thought}")
             self._say(self.name, thought, mood="think")
             self._last_chat = _t.time()
         self.root.after(600_000, self._idle_thought)
+
+    def _jobs_tick(self) -> None:
+        """Scheduled jobs: checked every minute, delivered locally;
+        quiet hours hold, acting jobs ask first (Brain.tick_jobs)."""
+        try:
+            for reply in self.brain.tick_jobs():
+                self._deliver(reply)
+        except Exception:
+            pass
+        self.root.after(60_000, self._jobs_tick)
 
     def _load_anim(self) -> None:
         self.anim = {}
@@ -1002,6 +1007,7 @@ class ZiggyWindow:
         kind = action["kind"]
         if kind == "timer":
             def fire() -> None:
+                self.brain.complete_job(action.get("job_id", ""))
                 self.root.bell()
                 self._say(self.name, f"⏰ {action['text']}", mood="happy")
                 if self.cfg.get("voice"):
@@ -1057,6 +1063,7 @@ class ZiggyWindow:
                         _reset_voice_client("chatterbox")
                     elif kind == "install_memvid":
                         self.brain.reset_memvid()
+                self.brain.appraise_result(kind, result)
                 self.brain.journal(f"Ran: {action.get('label', kind)}")
                 if result is not None:
                     self.root.after(0, lambda: self._deliver(result))

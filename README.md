@@ -248,3 +248,33 @@ file at 50 MB — Nova warns as it fills (year shards are the fix;
 your JSON has no cap). If memvid is absent or ever hiccups, recall
 falls back to the old JSON scan unchanged. Full detail:
 `docs/memvid-memory.md`.
+
+### v5.0.0: personality layer — all four integrations land
+
+Desktop hands (v4.10), Qwen voice (v4.11), memvid memory (v4.12)
+and now the personality layer: Nova's inner life is native and
+persistent, borrowing *patterns* from hermes-desktop (MIT,
+credited — it's an Electron shell with no personality engine, so
+no code came with them). Memory finally reaches free chat,
+relevance-scored inside hard budgets (notes ≤2200 chars, about
+Cat ≤1375; "memory status" shows capacity). Her flavour lives in
+an editable `SOUL.md` in `Documents\ZiggyPC` ("show your soul",
+"reset soul" asks first) under core talk rules that stay in
+code. A slow-growing bond (interactions + distinct days, never
+decays, no guilt language) colours her greeting through
+getting-to-know-you → familiar → close → bonded. Mood is
+drives × valence/arousal appraised from praise, frustration and
+build success/failure, with hysteresis so it doesn't flip on one
+message. Opinions are settled and stored (`opinions.json`,
+seeded with alien Nova and the rest of canon; "your opinions",
+"change your mind about X to …" asks, then stores). Idle
+thoughts generate from drive + bond + time of day + journal,
+anti-repeat across restarts. Chat persists in `sessions.jsonl`
+— restart resumes the conversation, and "recall …" searches
+notes + journal + sessions ("forget everything" purges notes
+and sessions). Scheduled jobs (`jobs.json`, quiet hours
+23:00–08:00, local delivery, acting jobs ask first): "remind me
+daily at 9am to …", "every 2 hours remind me to …", "jobs",
+"cancel job 1" — and "remind me in 20 minutes" works as before,
+now restart-proof. `drives.json` migrates v1→v2 preserving
+state. Full detail: `docs/personality.md`.

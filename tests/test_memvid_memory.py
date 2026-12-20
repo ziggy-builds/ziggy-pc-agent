@@ -266,7 +266,7 @@ class BrainMemvidTests(unittest.TestCase):
                       self.brain.handle("recall raptor").text)
         self.assertEqual(
             self.brain.handle("forget everything").text,
-            "Memory cleared.")
+            "Memory cleared — notes and session log purged.")
         reply = self.brain.handle("recall raptor plans")
         self.assertNotIn("secret raptor plans", reply.text)
         frames = json.loads(
@@ -323,7 +323,7 @@ class BrainMemvidTests(unittest.TestCase):
         self.assertIn("50 MB free cap", reply.text)
 
     def test_version(self):
-        self.assertEqual(A.VERSION, "4.12.0")
+        self.assertEqual(A.VERSION, "5.0.0")
 
 
 class WorkerProtocolTests(unittest.TestCase):

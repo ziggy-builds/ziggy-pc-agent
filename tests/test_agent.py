@@ -218,10 +218,12 @@ class V473Tests(unittest.TestCase):
         # Nova identity reaches the coder model, not just "yourself".
         self.assertIn("female alien", prompts[-1])
         self.assertIn("gold crescent", prompts[-1])
-        # Simulate update + restart: new Brain, empty chat history.
+        # Simulate update + restart: new Brain; v5 restores the
+        # session tail instead of amnesia.
         prompts.clear()
         restarted = self._brain(prompts)
-        self.assertEqual(restarted.history, [])
+        self.assertTrue(any("bust" in m["content"]
+                            for m in restarted.history))
         reply = restarted.handle("fix it try again")
         self.assertEqual(reply.action["kind"], "blender_freeform")
         self.assertIn("bust", prompts[-1])
