@@ -1097,7 +1097,7 @@ def choose_model(models: list[str], kind: str, cfg: dict) -> str | None:
     """Route: coder model for code, vision for screen, chat otherwise.
     Falls back to the chat model, then to any installed model."""
     wanted = {"code": cfg.get("coder_model", "qwen2.5-coder"),
-              "vision": cfg.get("vision_model", "moondream"),
+              "vision": cfg.get("vision_model", "qwen3-vl:4b-instruct"),
               "embed": cfg.get("embed_model", "nomic-embed-text"),
               "chat": cfg.get("ollama_model", "llama3.2")}.get(kind)
     names = [m.split(":")[0] for m in models]
@@ -1556,7 +1556,7 @@ def upgrade_brain() -> Reply:
         / "ollama.exe")
     pulled = []
     for model in ("qwen3:8b", "qwen2.5-coder:7b", "nomic-embed-text",
-                  "moondream"):
+                  "qwen3-vl:4b-instruct"):
         try:
             run = subprocess.run([ollama, "pull", model],
                                  capture_output=True, text=True,
@@ -1574,6 +1574,8 @@ def upgrade_brain() -> Reply:
     except Exception:
         cfg = {}
     cfg["ollama_model"] = "qwen3:8b"
+    if "qwen3-vl:4b-instruct" in pulled:
+        cfg["vision_model"] = "qwen3-vl:4b-instruct"
     if "qwen2.5-coder:7b" in pulled:
         cfg["coder_model"] = "qwen2.5-coder:7b"
     cfg_file.write_text(json.dumps(cfg, indent=2))

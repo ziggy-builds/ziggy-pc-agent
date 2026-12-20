@@ -28,7 +28,7 @@ NAVY, TEAL, GOLD, CREAM = "#0a1830", "#14b8a6", "#d99a2b", "#f3ead8"
 
 def load_config() -> dict:
     cfg = {"ollama_model": "llama3.2", "coder_model": "qwen2.5-coder",
-           "vision_model": "moondream", "embed_model": "nomic-embed-text",
+           "vision_model": "qwen3-vl:4b-instruct", "embed_model": "nomic-embed-text",
            "update_repo": "ziggy-builds/ziggy-pc-agent",
            "ollama_endpoint": "http://localhost:11434",
            "voice": False, "always_on_top": True, "skin": "nova"}
