@@ -67,14 +67,91 @@ def _play_wav(wav: str) -> None:
     winsound.PlaySound(wav, winsound.SND_FILENAME)
 
 
+def _scan_protocol(lines, want: str) -> dict | None:
+    """First JSON object in `lines` that has key `want`, else None.
+
+    Library chatter (download bars, warnings) can precede protocol
+    lines; v4.9.0 parsed only line 1 and reported 'no response'."""
+    for line in lines:
+        line = (line or "").strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            obj = json.loads(line)
+        except Exception:
+            continue
+        if isinstance(obj, dict) and want in obj:
+            return obj
+    return None
+
+
+def _plain_voice_error(raw: str) -> str:
+    """Turn a raw engine error into words Cat can act on."""
+    low = (raw or "").lower()
+    if "out of memory" in low or "cuda oom" in low:
+        return ("your GPU ran out of memory (Ollama may be holding it) "
+                f"[{raw[:160]}]")
+    if "no cuda" in low or "cuda driver" in low or "nvidia" in low:
+        return f"the GPU/driver didn't answer [{raw[:160]}]"
+    if any(w in low for w in ("connection", "timed out", "timeout",
+                              "name resolution", "ssl", "http")):
+        return f"the model download hit a network problem [{raw[:160]}]"
+    if "no module" in low or "modulenotfound" in low:
+        return f"a piece of the install is missing [{raw[:160]}]"
+    return raw[:300] or "no response from the voice engine"
+
+
 class _ChatterboxClient:
     """Resident Chatterbox-Turbo process: model loads once, then each
-    sentence is a JSON line. Any failure -> caller falls back to Kokoro."""
+    sentence is a JSON line. Any failure -> caller falls back to Kokoro.
+    stderr goes to voice_server.log so failures are diagnosable."""
+
+    LOAD_TIMEOUT = 900      # first load may finish a model download
+    SYNTH_TIMEOUT = 240
 
     def __init__(self) -> None:
         self.proc = None
         self.lock = threading.Lock()
         self.dead = False
+        self.retried = False
+        self.last_error = ""
+        self._lines = None  # queue of stdout lines from reader thread
+
+    def _reader(self, stream, queue) -> None:
+        try:
+            for line in stream:
+                queue.put(line)
+        except Exception:
+            pass
+        queue.put(None)  # EOF
+
+    def _await(self, want: str, timeout: float) -> dict:
+        """Wait for a protocol line with key `want`, skipping chatter."""
+        import queue as _queue
+        deadline = time.time() + timeout
+        seen: list[str] = []
+        while True:
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                raise RuntimeError(
+                    f"voice engine didn't answer within {int(timeout)}s "
+                    f"(last output: {' | '.join(seen[-3:])[:200] or 'none'})")
+            try:
+                line = self._lines.get(timeout=min(remaining, 5))
+            except _queue.Empty:
+                if self.proc is not None and self.proc.poll() is not None:
+                    raise RuntimeError(
+                        "voice engine exited while loading "
+                        f"(code {self.proc.returncode}); see voice status")
+                continue
+            if line is None:
+                raise RuntimeError(
+                    "voice engine closed its output while loading; "
+                    "see voice status for the log tail")
+            seen.append(line.strip())
+            obj = _scan_protocol([line], want)
+            if obj is not None:
+                return obj
 
     def _start(self) -> bool:
         try:
@@ -85,59 +162,83 @@ class _ChatterboxClient:
         if not (py.exists() and ref.exists()):
             return False
         server = Path(__file__).parent / "chatterbox_server.py"
-        env = dict(os.environ, HF_HOME=str(ref.parent / "hf"))
+        env = dict(os.environ, HF_HOME=str(ref.parent / "hf"),
+                   HF_HUB_DISABLE_PROGRESS_BARS="1",
+                   TRANSFORMERS_VERBOSITY="error",
+                   TOKENIZERS_PARALLELISM="false",
+                   PYTHONUNBUFFERED="1")
+        log_path = data_dir() / "voice_server.log"
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        self._log_fh = open(log_path, "ab")
+        self._log_fh.write(
+            f"\n--- chatterbox start {time.strftime('%Y-%m-%d %H:%M:%S')} ---\n"
+            .encode())
+        self._log_fh.flush()
         self.proc = subprocess.Popen(
-            [str(py), str(server), str(ref)], stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
-            env=env,
+            [str(py), "-u", str(server), str(ref)],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=self._log_fh, text=True, env=env,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        # First line arrives after model load + reference prep (can take
-        # a while on first ever run while weights download).
-        line = self.proc.stdout.readline() if self.proc.stdout else ""
-        ready = json.loads(line) if line.strip() else {}
+        import queue as _queue
+        self._lines = _queue.Queue()
+        threading.Thread(target=self._reader,
+                         args=(self.proc.stdout, self._lines),
+                         daemon=True).start()
+        ready = self._await("ready", self.LOAD_TIMEOUT)
         if not ready.get("ready"):
-            raise RuntimeError(ready.get("error", "voice server failed"))
+            raise RuntimeError(_plain_voice_error(
+                str(ready.get("error", "voice server failed"))))
         return True
 
+    def _kill(self) -> None:
+        if self.proc is not None:
+            try:
+                self.proc.kill()
+            except Exception:
+                pass
+            self.proc = None
+
     def synth(self, text: str, temperature: float) -> str | None:
-        """Synthesize one sentence; return wav path or None on failure."""
+        """Synthesize one sentence; return wav path or None on failure.
+        One fresh-process retry, then rest for the session."""
         import tempfile
         with self.lock:
             if self.dead:
                 return None
-            try:
-                if self.proc is None or self.proc.poll() is not None:
-                    if not self._start():
-                        return None
-                with tempfile.NamedTemporaryFile(
-                        suffix=".wav", delete=False) as fh:
-                    wav = fh.name
-                assert self.proc.stdin and self.proc.stdout
-                self.proc.stdin.write(json.dumps(
-                    {"text": text, "out": wav,
-                     "temperature": temperature}) + "\n")
-                self.proc.stdin.flush()
-                reply = json.loads(self.proc.stdout.readline())
-                if reply.get("ok") and os.path.exists(wav) \
-                        and os.path.getsize(wav) > 1000:
-                    return wav
-                raise RuntimeError(reply.get("error", "synth failed"))
-            except Exception as exc:
+            for attempt in (1, 2):
                 try:
-                    (data_dir() / "voice.log").write_text(
-                        f"chatterbox: {exc}", encoding="utf-8")
-                except Exception:
-                    pass
-                # One retry with a fresh process next time, then give up
-                # for the session so replies never stall on a dead engine.
-                if self.proc is not None:
+                    if self.proc is None or self.proc.poll() is not None:
+                        if not self._start():
+                            return None
+                    with tempfile.NamedTemporaryFile(
+                            suffix=".wav", delete=False) as fh:
+                        wav = fh.name
+                    assert self.proc.stdin
+                    self.proc.stdin.write(json.dumps(
+                        {"text": text, "out": wav,
+                         "temperature": temperature}) + "\n")
+                    self.proc.stdin.flush()
+                    reply = self._await("ok", self.SYNTH_TIMEOUT)
+                    if reply.get("ok") and os.path.exists(wav) \
+                            and os.path.getsize(wav) > 1000:
+                        self.retried = False
+                        return wav
+                    raise RuntimeError(_plain_voice_error(
+                        str(reply.get("error", "synth failed"))))
+                except Exception as exc:
+                    self.last_error = str(exc)
                     try:
-                        self.proc.kill()
+                        (data_dir() / "voice.log").write_text(
+                            f"chatterbox: {exc}", encoding="utf-8")
                     except Exception:
                         pass
-                    self.proc = None
+                    self._kill()
+                    if attempt == 1 and not self.retried:
+                        self.retried = True
+                        continue  # one retry with a fresh process
                     self.dead = True
-                return None
+                    return None
+            return None
 
 
 _CHATTERBOX = _ChatterboxClient()

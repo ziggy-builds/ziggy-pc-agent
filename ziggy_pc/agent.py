@@ -25,7 +25,7 @@ except ImportError:  # direct script use
     from mind import Mind, facet_for
 
 APP_NAME = "ZiggyPC"
-VERSION = "4.9.0"
+VERSION = "4.9.1"
 
 KNOWN_APPS = {
     "notepad": "notepad.exe", "calculator": "calc.exe", "paint": "mspaint.exe",
@@ -2205,6 +2205,25 @@ def voice_status() -> str:
         "- Windows SAPI: always available",
         "Pick one with 'voice engine auto/chatterbox/kokoro/piper'.",
     ]
+    try:
+        last = (data_dir() / "voice.log").read_text(
+            encoding="utf-8", errors="ignore").strip()
+        if last:
+            lines.append(f"Last voice error: {last[:300]}")
+    except Exception:
+        pass
+    try:
+        tail = (data_dir() / "voice_server.log").read_text(
+            encoding="utf-8", errors="ignore").strip().splitlines()
+        interesting = [ln for ln in tail[-30:]
+                       if any(w in ln.lower() for w in
+                              ("error", "traceback", "exception",
+                               "failed", "cuda", "memory"))]
+        if interesting:
+            lines.append("Chatterbox log tail: "
+                         + " | ".join(interesting[-3:])[:400])
+    except Exception:
+        pass
     return "\n".join(lines)
 
 
@@ -2245,11 +2264,19 @@ def install_expressive_voice() -> Reply:
     root = ref.parent
     root.mkdir(parents=True, exist_ok=True)
     try:
-        if not py.exists():
+        # A venv python existing doesn't mean the install finished; if
+        # chatterbox doesn't import, (re)run the package installs.
+        importable = py.exists() and subprocess.run(
+            [str(py), "-c", "import chatterbox, torch, torchaudio"],
+            capture_output=True, timeout=300,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        ).returncode == 0
+        if not importable:
             uv = _find_uv(root)
-            # Python 3.11 is what upstream tested; torch 2.6.0 is pinned.
-            subprocess.run([str(uv), "venv", "--python", "3.11",
-                            str(root / "venv")], check=True, timeout=600)
+            if not py.exists():
+                # Python 3.11 is what upstream tested; torch pinned below.
+                subprocess.run([str(uv), "venv", "--python", "3.11",
+                                str(root / "venv")], check=True, timeout=600)
             # CUDA build first (RTX 2080 SUPER is sm_75, fine on cu126);
             # plain PyPI wheel as fallback if the CUDA index is unreachable.
             cuda = subprocess.run(
@@ -2274,26 +2301,67 @@ def install_expressive_voice() -> Reply:
                          mood="think")
         # Warm-up: downloads the ~4 GB model into tools/chatterbox/hf and
         # proves the engine loads on this GPU before we promise anything.
+        # stderr goes to its own log: v4.9.0 merged it into stdout and
+        # parsed only line 1, so any download/warning line before the
+        # ready message read as "no response" and hid the real error.
         server = Path(__file__).parent / "chatterbox_server.py"
-        env = dict(os.environ, HF_HOME=str(root / "hf"))
-        proc = subprocess.Popen(
-            [str(py), str(server), str(ref)], stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-            env=env,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        try:
-            out, _ = proc.communicate(
-                input='{"quit": true}\n', timeout=1800)
-            first = (out or "").strip().splitlines()
-            ready = json.loads(first[0]) if first else {}
-        except Exception:
-            proc.kill()
-            ready = {}
+        env = dict(os.environ, HF_HOME=str(root / "hf"),
+                   HF_HUB_DISABLE_PROGRESS_BARS="1",
+                   TRANSFORMERS_VERBOSITY="error",
+                   TOKENIZERS_PARALLELISM="false",
+                   PYTHONUNBUFFERED="1")
+        log_path = data_dir() / "voice_server.log"
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        ready: dict = {}
+        with open(log_path, "ab") as log_fh:
+            log_fh.write(
+                f"\n--- chatterbox install warm-up "
+                f"{time.strftime('%Y-%m-%d %H:%M:%S')} ---\n".encode())
+            log_fh.flush()
+            proc = subprocess.Popen(
+                [str(py), "-u", str(server), str(ref)],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=log_fh, text=True, env=env,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            try:
+                out, _ = proc.communicate(
+                    input='{"quit": true}\n', timeout=1800)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                out, _ = proc.communicate()
+                ready = {"error": "model load/download took over "
+                                  "30 minutes and I stopped it"}
+            if not ready:
+                for line in (out or "").splitlines():
+                    line = line.strip()
+                    if not line.startswith("{"):
+                        continue
+                    try:
+                        obj = json.loads(line)
+                    except Exception:
+                        continue
+                    if isinstance(obj, dict) and "ready" in obj:
+                        ready = obj
+                        break
         if not ready.get("ready"):
+            tail = ""
+            try:
+                tail = log_path.read_text(
+                    encoding="utf-8", errors="ignore")[-400:].strip()
+            except Exception:
+                pass
+            detail = str(ready.get("error") or
+                         (tail.splitlines()[-1] if tail else "no response"))
+            try:
+                (data_dir() / "voice.log").write_text(
+                    f"chatterbox install warm-up: {detail}",
+                    encoding="utf-8")
+            except Exception:
+                pass
             return Reply("Chatterbox installed but didn't load: "
-                         f"{ready.get('error', 'no response')}. Kokoro "
-                         "stays my voice; tell Ziggy that message.",
-                         mood="think")
+                         f"{detail}. Kokoro stays my voice. Say 'voice "
+                         "status' for the log tail, and tell Ziggy that "
+                         "message.", mood="think")
         device = ready.get("device", "cpu")
     except Exception as exc:
         return Reply(f"Expressive voice install failed ({exc}). Kokoro "

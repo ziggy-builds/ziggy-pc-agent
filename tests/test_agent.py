@@ -281,3 +281,108 @@ class VoiceTextTests(unittest.TestCase):
         reply = brain.handle("voice status")
         self.assertIn("Chatterbox", reply.text)
         self.assertIn("Kokoro", reply.text)
+
+
+class ChatterboxLoadTests(unittest.TestCase):
+    """v4.9.0 bug: library chatter before the ready line read as
+    'no response'. Protocol parsing must scan, not take line 1."""
+
+    def test_scan_skips_chatter(self):
+        from ziggy_pc.app import _scan_protocol, _plain_voice_error
+        lines = ["Fetching 8 files: 100%|####|", "Warning: something",
+                 '{"ready": true, "device": "cuda"}']
+        self.assertEqual(_scan_protocol(lines, "ready")["device"], "cuda")
+        self.assertIsNone(_scan_protocol(lines, "ok"))
+        self.assertIn("GPU ran out of memory",
+                      _plain_voice_error("CUDA out of memory. Tried..."))
+        self.assertIn("network", _plain_voice_error("ConnectionError"))
+
+    def test_await_slow_start_and_crash(self):
+        import queue as _queue
+        import threading
+        import time as _time
+        from ziggy_pc.app import _ChatterboxClient
+        client = _ChatterboxClient()
+        client._lines = _queue.Queue()
+        client.proc = type("P", (), {"poll": lambda self: None})()
+
+        def feed():
+            _time.sleep(0.2)
+            client._lines.put("Downloading model...\n")
+            client._lines.put('{"ready": true, "device": "cuda"}\n')
+        threading.Thread(target=feed, daemon=True).start()
+        self.assertTrue(client._await("ready", 5)["ready"])
+        # Crash: process exits, no protocol line -> clear error, no hang.
+        client._lines = _queue.Queue()
+        client.proc = type("P", (), {"poll": lambda self: 1,
+                                     "returncode": 1})()
+        with self.assertRaises(RuntimeError) as ctx:
+            client._await("ready", 5)
+        self.assertIn("exited", str(ctx.exception))
+
+    def test_synth_retries_once_then_rests(self):
+        from ziggy_pc.app import _ChatterboxClient
+        client = _ChatterboxClient()
+        calls = []
+
+        def boom():
+            calls.append(1)
+            raise RuntimeError("voice engine exited while loading")
+        client._start = boom
+        self.assertIsNone(client.synth("hello", 0.8))
+        self.assertEqual(len(calls), 2)  # first try + one retry
+        self.assertTrue(client.dead)
+        self.assertIn("exited", client.last_error)
+
+    def test_server_protocol_isolated_from_chatter(self):
+        import json as _json
+        import subprocess as _sp
+        root = Path(tempfile.mkdtemp(prefix="cb_stub_"))
+        (root / "chatterbox").mkdir()
+        (root / "torch.py").write_text(
+            "class _C:\n"
+            "    @staticmethod\n"
+            "    def is_available(): return False\n"
+            "    @staticmethod\n"
+            "    def empty_cache(): pass\n"
+            "cuda = _C()\n")
+        (root / "torchaudio.py").write_text(
+            "def save(path, wav, sr):\n"
+            "    open(path, 'wb').write(b'x' * 2000)\n")
+        (root / "chatterbox" / "__init__.py").write_text("")
+        (root / "chatterbox" / "tts_turbo.py").write_text(
+            "class ChatterboxTurboTTS:\n"
+            "    sr = 24000\n"
+            "    @classmethod\n"
+            "    def from_pretrained(cls, device=None):\n"
+            "        print('Fetching files: 100%')  # stdout chatter\n"
+            "        return cls()\n"
+            "    def prepare_conditionals(self, ref): pass\n"
+            "    def generate(self, text, temperature=0.8):\n"
+            "        print('synthesizing...')\n"
+            "        return object()\n")
+        ref = root / "ref.wav"
+        ref.write_bytes(b"x" * 2000)
+        out_wav = root / "out.wav"
+        server = (Path(__file__).resolve().parent.parent
+                  / "ziggy_pc" / "chatterbox_server.py")
+        env = dict(os.environ, PYTHONPATH=str(root))
+        proc = _sp.Popen([sys.executable, "-u", str(server), str(ref)],
+                         stdin=_sp.PIPE, stdout=_sp.PIPE,
+                         stderr=_sp.PIPE, text=True, env=env)
+        try:
+            from ziggy_pc.app import _scan_protocol
+            ready = _scan_protocol([proc.stdout.readline()], "ready")
+            self.assertTrue(ready and ready["ready"])
+            proc.stdin.write(_json.dumps(
+                {"text": "hi", "out": str(out_wav)}) + "\n")
+            proc.stdin.flush()
+            reply = _scan_protocol([proc.stdout.readline()], "ok")
+            self.assertTrue(reply and reply["ok"])
+            self.assertGreater(out_wav.stat().st_size, 1000)
+            proc.stdin.write('{"quit": true}\n')
+            proc.stdin.flush()
+            self.assertEqual(proc.wait(timeout=10), 0)
+        finally:
+            if proc.poll() is None:
+                proc.kill()

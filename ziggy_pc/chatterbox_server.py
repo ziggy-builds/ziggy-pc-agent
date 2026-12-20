@@ -21,9 +21,18 @@ import sys
 import time
 
 
+# Protocol channel: keep the real stdout for JSON lines only. Torch/HF
+# print progress bars and warnings to stdout/stderr; if those interleave
+# with protocol lines the client can't parse the ready message (that was
+# the v4.9.0 "installed but didn't load: no response" bug). Everything
+# else the libraries print goes to stderr, which the client logs.
+_PROTOCOL = sys.stdout
+sys.stdout = sys.stderr
+
+
 def emit(obj) -> None:
-    sys.stdout.write(json.dumps(obj) + "\n")
-    sys.stdout.flush()
+    _PROTOCOL.write(json.dumps(obj) + "\n")
+    _PROTOCOL.flush()
 
 
 def main() -> int:

@@ -130,3 +130,14 @@ fallback chain Chatterbox → Kokoro → Piper → Windows SAPI, so she never
 goes silent if the GPU is busy. `voice status` shows what's installed;
 `voice engine auto|chatterbox|kokoro|piper` picks. Research and
 runner-ups (Orpheus, Dia, CSM, CosyVoice, Fish, F5): `docs/voice-research.md`.
+
+### v4.9.1: expressive voice load fix
+
+v4.9.0 could report "installed but didn't load: no response" even when
+Chatterbox loaded fine: download/warning chatter merged into the output
+stream broke the ready-message parse, and hid the real error when it
+did fail. Protocol lines are now isolated and scanned, load/synth have
+timeouts with one fresh-process retry, engine stderr is logged to
+`voice_server.log`, and `voice status` shows the last error + log tail
+in plain words. Re-running "install expressive voice" also repairs a
+half-finished install.
