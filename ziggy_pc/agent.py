@@ -7,6 +7,7 @@ an optional *action* dict; the GUI asks the user before opening apps/URLs.
 from __future__ import annotations
 
 import json
+import math
 import os
 import platform
 import re
@@ -25,7 +26,7 @@ except ImportError:  # direct script use
     from mind import Mind, facet_for
 
 APP_NAME = "ZiggyPC"
-VERSION = "4.9.2"
+VERSION = "4.9.3"
 
 KNOWN_APPS = {
     "notepad": "notepad.exe", "calculator": "calc.exe", "paint": "mspaint.exe",
@@ -299,8 +300,131 @@ def github_search(query: str, limit: int = 5) -> list[dict]:
     with urllib.request.urlopen(req, timeout=12) as resp:
         data = json.loads(resp.read().decode("utf-8"))
     return [{"name": r["full_name"], "stars": r["stargazers_count"],
-             "desc": (r.get("description") or "")[:90],
-             "url": r["html_url"]} for r in data.get("items", [])]
+             "desc": (r.get("description") or "")[:140],
+             "url": r["html_url"],
+             "license": ((r.get("license") or {}).get("spdx_id")
+                         or "no license"),
+             "pushed_at": r.get("pushed_at") or "",
+             "language": r.get("language") or "",
+             "archived": bool(r.get("archived")),
+             "fork": bool(r.get("fork"))}
+            for r in data.get("items", [])]
+
+
+# ---------------------------------------------------------------------------
+# Self-enhancement search: "search github for anything that would make
+# you better" must actually search, across Nova's own stack — not fall
+# through to free chat, where the local model invents a canned answer
+# about whatever projects it imagines and then repeats it verbatim.
+# ---------------------------------------------------------------------------
+
+SELF_UPGRADE_AREAS = [
+    {"area": "Memory", "query": "llm agent long term memory stars:>100",
+     "gives": "a better long-term memory than my notes + embeddings — "
+              "I'd remember what we build and decide across weeks, "
+              "not just recall keywords"},
+    {"area": "Voice", "query": "expressive tts stars:>50",
+     "gives": "more life in my voice on top of Kokoro af_nova + "
+              "Chatterbox — better prosody, emotion and timing when "
+              "I talk and read aloud"},
+    {"area": "Vision",
+     "query": "gui agent vision stars:>50",
+     "gives": "sharper eyes for the Look button — reading your "
+              "screen, buttons and errors instead of just describing "
+              "the picture"},
+    {"area": "Blender", "query": "blender mcp automation stars:>20",
+     "gives": "stronger Blender hands — driving scenes, materials "
+              "and animation directly instead of one generated "
+              "script at a time"},
+    {"area": "Desktop hands",
+     "query": "desktop agent computer use automation stars:>100",
+     "gives": "real desktop hands — clicking, typing and finishing "
+              "multi-step jobs on your PC, not just opening apps"},
+    {"area": "Personality",
+     "query": "ai companion llm stars:>20",
+     "gives": "a richer inner life on top of my drives and facets — "
+              "mood, attachment and opinions that carry between "
+              "conversations"},
+]
+
+_PERMISSIVE_LICENSES = {"MIT", "Apache-2.0", "BSD-2-Clause",
+                        "BSD-3-Clause", "ISC", "Unlicense", "CC0-1.0"}
+
+
+def _upgrade_score(repo: dict, now: float | None = None) -> float:
+    """Rank a candidate: stars, recency and a usable license."""
+    if repo.get("archived"):
+        return -100.0
+    score = math.log10(max(int(repo.get("stars") or 0), 0) + 1) * 2.0
+    pushed = str(repo.get("pushed_at") or "")
+    try:
+        when = datetime.strptime(pushed[:10], "%Y-%m-%d").timestamp()
+        age_years = max(((now or time.time()) - when) / 31_536_000, 0)
+        score += max(2.0 - age_years, -2.0)  # fresh beats stale
+    except (ValueError, OverflowError, OSError):
+        score -= 0.5
+    license_id = str(repo.get("license") or "no license")
+    if license_id in _PERMISSIVE_LICENSES:
+        score += 1.0
+    elif license_id.startswith(("GPL", "LGPL", "AGPL", "MPL")):
+        score += 0.25
+    elif license_id in ("no license", "NOASSERTION"):
+        score -= 1.0  # can't safely adopt it
+    if repo.get("fork"):
+        score -= 0.5
+    return score
+
+
+def rank_upgrade_picks(candidates: list[dict],
+                       limit: int = 6) -> list[dict]:
+    """Dedupe by repo, keep the best per stack area, rank overall."""
+    by_name: dict[str, dict] = {}
+    for cand in candidates:
+        cand = dict(cand)
+        cand["score"] = _upgrade_score(cand)
+        if cand["score"] <= -50:
+            continue
+        key = cand["name"].lower()
+        if key not in by_name or cand["score"] > by_name[key]["score"]:
+            by_name[key] = cand
+    best_per_area: dict[str, dict] = {}
+    for cand in by_name.values():
+        area = cand.get("area", "")
+        if (area not in best_per_area
+                or cand["score"] > best_per_area[area]["score"]):
+            best_per_area[area] = cand
+    picks = sorted(best_per_area.values(),
+                   key=lambda c: c["score"], reverse=True)
+    if len(picks) < limit:  # backfill with runners-up from any area
+        chosen = {p["name"].lower() for p in picks}
+        rest = sorted((c for c in by_name.values()
+                       if c["name"].lower() not in chosen),
+                      key=lambda c: c["score"], reverse=True)
+        picks += rest[:limit - len(picks)]
+    return picks[:limit]
+
+
+_ORDINALS = {"first": 1, "second": 2, "third": 3, "fourth": 4,
+             "fifth": 5, "sixth": 6, "1st": 1, "2nd": 2, "3rd": 3,
+             "4th": 4, "5th": 5, "6th": 6, "one": 1, "two": 2,
+             "three": 3, "four": 4, "five": 5, "six": 6}
+
+
+def _is_self_upgrade_intent(t: str) -> bool:
+    """'make you better' / 'enhance you' / 'search github ... for you'."""
+    if re.search(r"\b(make|improve|enhance|upgrade|better|smarter|"
+                 r"level up)\b[^.]*\b(you|yourself|nova)\b", t):
+        return True
+    if re.search(r"\b(you|yourself)\b[^.]*\b(better|smarter|"
+                 r"enhance\w*|improve\w*|upgrade\w*)\b", t):
+        return True
+    if "github" in t and re.search(
+            r"\b(for you|yourself|enhance|improve|upgrade|"
+            r"make you|help you|better)\b", t):
+        return True
+    return t in ("enhance yourself", "improve yourself",
+                 "upgrade yourself", "self improve",
+                 "self-improve", "level yourself up")
 
 
 class Brain:
@@ -316,6 +440,8 @@ class Brain:
         self.mind = Mind(data_dir())
         self.history: list[dict] = []
         self.attached: str = ""
+        self._upgrade_picks: list[dict] = []  # last self-upgrade search
+        self._last_reply_text: str = ""       # anti-repeat guard
 
     # -- last Blender build (survives restart, unlike chat history) ------
     def _remember_build(self, desc: str) -> None:
@@ -346,6 +472,110 @@ class Brain:
                 fh.write(f"- {stamp} {event}\n")
         except Exception:
             pass
+
+    # -- self-enhancement GitHub search ----------------------------------
+    def _self_upgrade_search(self) -> Reply:
+        candidates: list[dict] = []
+        failures = 0
+        for spec in SELF_UPGRADE_AREAS:
+            try:
+                results = github_search(spec["query"], limit=4)
+            except Exception:
+                failures += 1
+                continue
+            for repo in results:
+                candidates.append({**repo, "area": spec["area"],
+                                   "gives": spec["gives"]})
+        picks = rank_upgrade_picks(candidates)
+        if not picks:
+            return Reply(
+                "I actually tried to search GitHub for upgrades to "
+                "me — memory, voice, vision, Blender, desktop hands, "
+                "personality — but GitHub didn't answer"
+                + (f" ({failures} of {len(SELF_UPGRADE_AREAS)} "
+                   "searches failed)" if failures else "")
+                + ". Are we online, or rate-limited? Ask me again "
+                "in a minute and I'll rerun it for real.",
+                mood="think")
+        self._upgrade_picks = picks
+        self.journal("Searched GitHub for self-upgrades: "
+                     + ", ".join(p["name"] for p in picks))
+        lines = []
+        for i, p in enumerate(picks, 1):
+            updated = str(p.get("pushed_at") or "")[:7]
+            meta = f"★{p['stars']}, {p.get('license') or 'no license'}"
+            if updated:
+                meta += f", updated {updated}"
+            lines.append(
+                f"{i}. {p['name']} ({meta}) — {p['area']}: "
+                f"it would give me {p['gives']}."
+                + (f" Repo says: {p['desc']}" if p.get("desc") else ""))
+        top = picks[0]
+        return Reply(
+            "Okay, actually searching this time — for me, not a "
+            "project. I checked GitHub across my own stack: my qwen "
+            "brain and memory, Kokoro/Chatterbox voice, vision, "
+            "Blender, desktop hands, and my drives/personality. "
+            "Ranked by stars, how recently they're maintained, and "
+            "whether the license lets us use them:\n"
+            + "\n".join(lines)
+            + f"\nMy pick is #1, {top['name']} — biggest upgrade to "
+            f"my {top['area'].lower()} for the least risk. Say "
+            "“clone the second one” (or any number) and I'll ask "
+            "before cloning it into my repos — I never run cloned "
+            "code without you. “Open the first one” just shows it.",
+            mood="happy")
+
+    def _upgrade_followup(self) -> Reply:
+        """'to enhance you' after a search: use the cache, don't repeat."""
+        picks = self._upgrade_picks
+        if not picks:
+            return self._self_upgrade_search()
+        short = "; ".join(
+            f"#{i} {p['name']} for my {p['area'].lower()}"
+            for i, p in enumerate(picks[:3], 1))
+        return Reply(
+            "Right — enhance *me*, got it. That's the shortlist I "
+            f"just pulled from GitHub: {short}"
+            + (f", plus {len(picks) - 3} more above."
+               if len(picks) > 3 else ".")
+            + " Pick one by number — “clone the second one” — or "
+            "say “search again” and I'll rerun it fresh.",
+            mood="happy")
+
+    def _upgrade_pick_reply(self, index: int, verb: str) -> Reply:
+        picks = self._upgrade_picks
+        if not picks:
+            return Reply(
+                "I don't have a shortlist yet — say “search github "
+                "for anything that would make you better” and I'll "
+                "pull real candidates for my memory, voice, vision, "
+                "Blender, hands and personality.", mood="think")
+        if index < 1 or index > len(picks):
+            return Reply(f"My shortlist only has {len(picks)} — "
+                         f"pick 1 to {len(picks)}.", mood="think")
+        p = picks[index - 1]
+        if verb == "open":
+            return Reply(f"Opening {p['name']} on GitHub…",
+                         mood="happy", confirm=True,
+                         action={"kind": "open_url", "target": p["url"],
+                                 "label": p["name"]})
+        if verb in ("clone", "install", "get", "try"):
+            return Reply(
+                f"Clone {p['name']} into my repos folder? It would "
+                f"give me {p['gives']}. I'll show you its setup "
+                "steps after — cloned code never runs without you.",
+                mood="think", confirm=True,
+                action={"kind": "git_clone", "target": p["name"],
+                        "label": f"clone {p['name']}"})
+        return Reply(
+            f"#{index} is {p['name']} (★{p['stars']}, "
+            f"{p.get('license') or 'no license'}) — {p['area']}: "
+            f"it would give me {p['gives']}."
+            + (f" Repo says: {p['desc']}" if p.get("desc") else "")
+            + f"\n{p['url']}\nSay “clone the {index} one” to fetch "
+            "it (I ask first), or “open it” to look.",
+            mood="happy")
 
     # -- helpers ------------------------------------------------------------
     def _search_files(self, query: str) -> Reply:
@@ -443,6 +673,27 @@ class Brain:
                      + " — ask me anything about it.", mood="happy")
 
     def handle(self, text: str) -> Reply:
+        """Route, then guard against repeating the previous reply.
+
+        The canned-repeat bug: free chat answered a GitHub request
+        with an invented reply, then sent it again verbatim when Cat
+        clarified. Identical consecutive replies now get an honest
+        acknowledgement instead of a copy-paste.
+        """
+        reply = self._handle(text)
+        normalized = re.sub(r"\s+", " ", reply.text.strip().lower())
+        if normalized and normalized == self._last_reply_text:
+            reply = Reply(
+                "Heard you — that's the same thing I just said, "
+                "sorry. Short version: " + reply.text.split("\n")[0],
+                mood=reply.mood, action=reply.action,
+                confirm=reply.confirm, preview=reply.preview)
+            normalized = re.sub(r"\s+", " ",
+                                reply.text.strip().lower())
+        self._last_reply_text = normalized
+        return reply
+
+    def _handle(self, text: str) -> Reply:
         raw = text.strip()
         t = raw.lower().strip(" .!?")
         if not t:
@@ -455,6 +706,9 @@ class Brain:
                 "• “find files called hatchling”\n"
                 "• “remember that …” / “what do you remember”\n"
                 "• “github search godot ai”\n"
+                "• “search github for anything that would make you "
+                "better” — upgrades for my memory, voice, vision, "
+                "Blender, hands and personality\n"
                 "• “make a blender dino” — builds live + preview (tree/rock/house/character/forest/village, colours too)\n"
                 "• “clone owner/repo”, “what changed”, “commit and push …”\n"
                 "• “remind me in 20 minutes to …”, “open project hatchling”\n"
@@ -521,6 +775,31 @@ class Brain:
         if t in ("open folder", "open that folder"):
             return Reply("Which one? Search for a file first and I'll offer "
                          "its folder.", mood="think")
+
+        # Self-enhancement: real GitHub search over her own stack.
+        # Must run before free chat — that fallthrough is what
+        # produced the canned, repeated non-search reply.
+        if t in ("to enhance you", "enhance you", "for you",
+                 "to make you better", "make you better",
+                 "improve you", "upgrade you", "for yourself",
+                 "to enhance yourself"):
+            return self._upgrade_followup()
+        if t in ("search again", "search github again",
+                 "rerun that search") and self._upgrade_picks:
+            return self._self_upgrade_search()
+        m = re.match(r"(?:clone|install|get|try|open|tell me about|"
+                     r"what about) (?:the )?(\w+)(?: one| pick)?$", t)
+        if m and m.group(1) in _ORDINALS and self._upgrade_picks:
+            verb = t.split()[0]
+            if verb in ("tell", "what"):
+                verb = "about"
+            return self._upgrade_pick_reply(_ORDINALS[m.group(1)], verb)
+        m = re.match(r"(?:the )?(\w+) one$", t)
+        if m and m.group(1) in _ORDINALS and self._upgrade_picks:
+            return self._upgrade_pick_reply(_ORDINALS[m.group(1)],
+                                            "about")
+        if _is_self_upgrade_intent(t):
+            return self._self_upgrade_search()
 
         m = re.match(r"github search (.+)", t)
         if m:
@@ -1108,12 +1387,12 @@ class Brain:
                 if msg["role"] == "user" and re.search(
                         r"\b(build|make|create|sculpt|bust)\b",
                         msg["content"].lower()):
-                    return self.handle(
+                    return self._handle(
                         "build in blender: " + msg["content"])
             # History is empty after a restart; the last build is saved.
             last = self._last_build()
             if last:
-                return self.handle("build in blender: " + last)
+                return self._handle("build in blender: " + last)
         if t in ("start", "go", "do it", "start working", "begin",
                  "yes start", "just do it") or \
                 t.startswith("start working"):
@@ -1121,11 +1400,11 @@ class Brain:
                 if msg["role"] == "user" and re.search(
                         r"\b(build|make|create|sculpt|bust|blender)\b",
                         msg["content"].lower()):
-                    return self.handle(
+                    return self._handle(
                         "build in blender: " + msg["content"])
             last = self._last_build()
             if last:
-                return self.handle("build in blender: " + last)
+                return self._handle("build in blender: " + last)
             # fall through to chat if nothing pending
 
         # free chat: local LLM if wired, else honest offline fallback
@@ -1155,6 +1434,24 @@ class Brain:
             if answer:
                 answer = re.sub(r"<think>.*?</think>", "",
                                 answer, flags=re.S).strip()
+                # Anti-repeat: a verbatim copy of my last reply gets
+                # one regeneration with the repeat named; the handle()
+                # guard acknowledges if it still comes back identical.
+                if re.sub(r"\s+", " ", answer.lower()) == \
+                        self._last_reply_text:
+                    try:
+                        retry = self.llm(
+                            raw + "\n(You just said that exact reply. "
+                            "Answer what Cat actually said now, "
+                            "differently and directly.)",
+                            system=system, history=list(self.history))
+                    except Exception:
+                        retry = None
+                    if retry:
+                        retry = re.sub(r"<think>.*?</think>", "",
+                                       retry, flags=re.S).strip()
+                        if retry:
+                            answer = retry
                 self.history.append({"role": "user", "content": raw})
                 self.history.append(
                     {"role": "assistant", "content": answer})
@@ -1197,7 +1494,19 @@ PERSONAS = {
              "answers. When Cat asks you to build or do something "
              "you have tools for, say you're on it in one line — "
              "never ask permission to start, never repeat a "
-             "previous reply."),
+             "previous reply. YOUR OWN STACK, know it cold: your "
+             "brain is a local qwen model via Ollama on Cat's PC; "
+             "your voice is Kokoro af_nova with Chatterbox-Turbo "
+             "for expressive laughs/sighs; you have drives, "
+             "Builder/Promo/Companion facets, a journal and "
+             "semantic memory; you build live in Blender, see "
+             "Cat's screen with the Look button, and use GitHub "
+             "tools. When Cat talks about enhancing or upgrading "
+             "you, talk about THAT stack — your memory, voice, "
+             "vision, Blender hands, desktop control, personality "
+             "— never generic projects, and never claim you "
+             "searched GitHub unless a tool result is in front "
+             "of you."),
 }
 
 

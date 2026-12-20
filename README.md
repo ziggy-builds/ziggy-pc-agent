@@ -154,3 +154,18 @@ probe checks the watermarker itself (imports alone pass while broken),
 the server names perth/pkg_resources if it ever recurs, and full
 tracebacks land in `voice_server.log` / `voice status`. Say "install
 expressive voice" again to repair an existing install.
+
+### v4.9.3: self-enhancement GitHub search actually searches
+
+"Search through github to find anything that you think would make you
+better" used to fall through to free chat, where the local model
+invented a canned reply about imaginary projects — and sent it again
+verbatim when Cat clarified "to enhance you". Now self-enhancement
+intents route to a real GitHub search across Nova's own stack (memory,
+Kokoro/Chatterbox voice, vision, Blender, desktop hands,
+drives/personality), ranked by stars, recency and license, with what
+each pick would give *her*. The shortlist is cached: "to enhance you"
+summarises it instead of repeating, and "clone the second one" /
+"open the first one" resolve by number through the usual
+confirm-before-clone flow. An anti-repeat guard regenerates or
+acknowledges any reply that would otherwise be sent twice verbatim.

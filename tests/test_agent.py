@@ -434,3 +434,109 @@ class ChatterboxLoadTests(unittest.TestCase):
         plain = _plain_voice_error(ready["error"])
         self.assertIn("watermarker", plain)
         self.assertIn("install expressive voice", plain)
+
+
+class SelfUpgradeSearchTests(unittest.TestCase):
+    """Cat: 'search through github to find anything that you think
+    would make you better' -> canned non-search reply, repeated
+    verbatim on 'to enhance you'. Must route to a real search over
+    her own stack, cache picks, and never repeat herself."""
+
+    def _stub_search(self, calls):
+        def fake(query, limit=5):
+            calls.append(query)
+            area = ("memory" if "memory" in query else
+                    "voice" if "tts" in query else
+                    "vision" if "vision" in query else
+                    "blender" if "blender" in query else
+                    "desktop" if "desktop" in query else "persona")
+            return [{"name": f"acme/{area}-kit", "stars": 1200,
+                     "desc": f"{area} toolkit",
+                     "url": f"https://github.com/acme/{area}-kit",
+                     "license": "MIT", "pushed_at": "2026-12-01",
+                     "language": "Python", "archived": False,
+                     "fork": False}]
+        return fake
+
+    def test_self_upgrade_routes_to_real_search_not_chat(self):
+        import ziggy_pc.agent as A
+        brain = Brain(Memory(Path(os.environ["ZIGGY_PC_HOME"]) / "mu.json"))
+        brain.llm = lambda *a, **k: "scan the galaxy canned reply"
+        calls = []
+        orig = A.github_search
+        A.github_search = self._stub_search(calls)
+        try:
+            reply = brain.handle(
+                "search through github to find anything that you "
+                "think would make you better")
+        finally:
+            A.github_search = orig
+        self.assertEqual(len(calls), len(A.SELF_UPGRADE_AREAS))
+        self.assertNotIn("canned", reply.text)
+        self.assertIn("acme/memory-kit", reply.text)
+        self.assertIn("Kokoro/Chatterbox voice", reply.text)
+        self.assertIn("My pick is #1", reply.text)
+        # Follow-up clarification resolves from cache, no re-search,
+        # and is not the same reply again.
+        reply2 = brain.handle("to enhance you")
+        self.assertNotEqual(reply2.text, reply.text)
+        self.assertIn("enhance *me*", reply2.text)
+        self.assertEqual(len(calls), len(A.SELF_UPGRADE_AREAS))
+        # Ordinal picks resolve to the cached shortlist.
+        second = brain._upgrade_picks[1]
+        reply3 = brain.handle("clone the second one")
+        self.assertTrue(reply3.confirm)
+        self.assertEqual(reply3.action["kind"], "git_clone")
+        self.assertEqual(reply3.action["target"], second["name"])
+        reply4 = brain.handle("the first one")
+        self.assertIn(brain._upgrade_picks[0]["name"], reply4.text)
+
+    def test_intent_detection(self):
+        from ziggy_pc.agent import _is_self_upgrade_intent
+        for yes in ("make you better", "enhance yourself",
+                    "search github for tools for you",
+                    "what would make you smarter",
+                    "find anything to improve you"):
+            self.assertTrue(_is_self_upgrade_intent(yes), yes)
+        for no in ("make a blender dino", "github search godot ai",
+                   "make the game better", "search web for raptors"):
+            self.assertFalse(_is_self_upgrade_intent(no), no)
+
+    def test_ranking_dedupe_license_recency_archived(self):
+        from ziggy_pc.agent import rank_upgrade_picks
+        base = {"desc": "", "url": "https://github.com/x/y",
+                "language": "Python", "fork": False}
+        cands = [
+            {**base, "name": "old/huge", "stars": 10000,
+             "license": "no license", "pushed_at": "2019-01-01",
+             "archived": False, "area": "Memory", "gives": "x"},
+            {**base, "name": "fresh/mit", "stars": 500,
+             "license": "MIT", "pushed_at": "2026-12-01",
+             "archived": False, "area": "Memory", "gives": "x"},
+            {**base, "name": "fresh/mit", "stars": 500,
+             "license": "MIT", "pushed_at": "2026-12-01",
+             "archived": False, "area": "Voice", "gives": "x"},
+            {**base, "name": "dead/repo", "stars": 99999,
+             "license": "MIT", "pushed_at": "2026-12-01",
+             "archived": True, "area": "Vision", "gives": "x"},
+        ]
+        picks = rank_upgrade_picks(cands)
+        names = [p["name"] for p in picks]
+        self.assertEqual(names[0], "fresh/mit")
+        self.assertEqual(names.count("fresh/mit"), 1)
+        self.assertNotIn("dead/repo", names)
+
+    def test_anti_repeat_regenerates_then_acknowledges(self):
+        brain = Brain(Memory(Path(os.environ["ZIGGY_PC_HOME"]) / "mr.json"))
+        answers = iter(["same canned line", "same canned line",
+                        "a fresh direct answer"])
+        brain.llm = lambda *a, **k: next(answers)
+        first = brain.handle("tell me something")
+        second = brain.handle("no, really, tell me")
+        self.assertEqual(first.text, "same canned line")
+        self.assertEqual(second.text, "a fresh direct answer")
+        # Deterministic replies repeated verbatim get acknowledged.
+        brain2 = Brain(Memory(Path(os.environ["ZIGGY_PC_HOME"]) / "mr2.json"))
+        brain2.handle("help")
+        again = brain2.handle("help")
+        self.assertTrue(again.text.startswith("Heard you"))
