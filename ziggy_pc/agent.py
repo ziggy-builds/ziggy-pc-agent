@@ -25,7 +25,7 @@ except ImportError:  # direct script use
     from mind import Mind, facet_for
 
 APP_NAME = "ZiggyPC"
-VERSION = "4.4.0"
+VERSION = "4.4.1"
 
 KNOWN_APPS = {
     "notepad": "notepad.exe", "calculator": "calc.exe", "paint": "mspaint.exe",
@@ -1826,7 +1826,7 @@ def hunyuan_rebuild() -> Reply:
 # ---------------------------------------------------------------------------
 
 PIPER_DIR_NAME = "piper"
-PIPER_VOICE = "en_US-amy-medium"
+PIPER_VOICE = "en_US-lessac-medium"
 
 
 def piper_paths() -> tuple[Path, Path]:
@@ -1847,7 +1847,7 @@ def install_voice() -> Reply:
             with zipfile.ZipFile(zip_path) as zf:
                 zf.extractall(root)
         base = ("https://huggingface.co/rhasspy/piper-voices/resolve/"
-                f"main/en/en_US/amy/medium/{PIPER_VOICE}")
+                f"main/en/en_US/lessac/medium/{PIPER_VOICE}")
         if not model.exists():
             urllib.request.urlretrieve(base + ".onnx", model)
         if not Path(str(model) + ".json").exists():
@@ -1857,7 +1857,7 @@ def install_voice() -> Reply:
         return Reply(f"Voice download failed ({exc}). Tell Ziggy.",
                      mood="think")
     if exe.exists() and model.exists():
-        return Reply("Voice installed — I'm Amy now, a local neural "
+        return Reply("Voice installed — a local neural "
                      "voice. Turn Voice on and I'll speak properly. "
                      "No cloud, all on your PC.", mood="happy")
     return Reply("Voice files didn't land where expected — tell Ziggy.",
