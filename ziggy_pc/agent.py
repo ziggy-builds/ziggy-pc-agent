@@ -1400,8 +1400,11 @@ def github_account(config: dict | None = None) -> Reply:
         user = _github_api("/user", token)
         repos = _github_api("/user/repos?per_page=10&sort=updated", token)
     except Exception as exc:
-        return Reply(f"GitHub login failed ({exc}). Token expired?",
-                     mood="think")
+        return Reply(f"GitHub login failed ({exc}). Saved token is "
+                     f"{len(token)} chars starting {token[:4]}… — a "
+                     "classic token is 40 chars starting ghp_. If "
+                     "yours differs, re-copy the full token and say "
+                     "“github token …” again.", mood="think")
     lines = "\n".join(f"• {r['full_name']} ★{r['stargazers_count']}"
                       for r in repos)
     return Reply(f"Logged in as {user['login']} "
