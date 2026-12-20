@@ -135,8 +135,8 @@ def _face_projection(material):
             n.inputs[1].default_value = b
         return n.outputs[0]
 
-    u = math('DIVIDE', math('ADD', sep.outputs["X"], 0.068), 0.16)
-    v = math('DIVIDE', math('SUBTRACT', sep.outputs["Z"], 1.395), 0.24)
+    u = math('DIVIDE', math('ADD', sep.outputs["X"], 0.08), 0.16)
+    v = math('DIVIDE', math('SUBTRACT', sep.outputs["Z"], 1.392), 0.24)
     comb = nt.nodes.new("ShaderNodeCombineXYZ")
     nt.links.new(u, comb.inputs["X"])
     nt.links.new(v, comb.inputs["Y"])
