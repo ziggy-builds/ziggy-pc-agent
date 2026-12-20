@@ -1706,7 +1706,7 @@ def hunyuan_rebuild() -> Reply:
                                  "positive": ["4", 0],
                                  "negative": ["4", 1],
                                  "latent_image": ["5", 0],
-                                 "seed": 42, "steps": 30, "cfg": 5.0,
+                                 "seed": __import__("random").randint(1, 999999999), "steps": 30, "cfg": 5.0,
                                  "sampler_name": "euler",
                                  "scheduler": "normal", "denoise": 1.0}},
                 "7": {"class_type": "VAEDecodeHunyuan3D",
