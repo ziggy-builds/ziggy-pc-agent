@@ -447,3 +447,18 @@ remember about hatchling") route to topic recall. Every
 exchange auto-saves to sessions.jsonl (verified; attach too)
 plus a once-a-day journal chat marker. Claim guard now
 preserves line breaks in multi-line replies.
+
+### v5.3.7: Blender build self-heal
+
+A free-form build died on Blender 5.3 with
+`KeyError: key "Subsurface" not found` — the coder model emitted
+the Blender 3.x Principled input name (renamed "Subsurface
+Weight" in 4.0). Three layers now: the coder prompt teaches the
+current 5.3 input names and bans unguarded `inputs[...]` /
+`nodes[...]` indexing; a preflight pass auto-patches renamed
+inputs (Subsurface/Specular/Transmission/Clearcoat/Sheen/
+Emission) and injects guarded `set_input()` / `principled()`
+helpers into every generated script — including scripts already
+on disk; and a crashed build feeds its traceback + script back
+to the coder and retries up to twice (status pill shows
+"fix attempt N") before reporting failure.

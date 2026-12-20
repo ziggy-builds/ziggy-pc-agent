@@ -42,7 +42,7 @@ except ImportError:  # direct script use
     from status import STATUS
 
 APP_NAME = "ZiggyPC"
-VERSION = "5.3.6"
+VERSION = "5.3.7"
 
 KNOWN_APPS = {
     "notepad": "notepad.exe", "calculator": "calc.exe", "paint": "mspaint.exe",
@@ -1770,7 +1770,7 @@ class Brain:
             if not generated:
                 return Reply("The coder model gave me nothing. "
                              "Nothing was built.", mood="think")
-            code = extract_code_block(generated)
+            code = prepare_blender_script(extract_code_block(generated))
             problems = validate_blender_script(code)
             try:
                 compile(code, "<blender>", "exec")
@@ -3250,7 +3250,7 @@ class Brain:
                 return Reply("The model gave me nothing. Try again, or "
                              "pull the coder model: "
                              "ollama pull qwen2.5-coder", mood="think")
-            code = extract_code_block(generated)
+            code = prepare_blender_script(extract_code_block(generated))
             problems = validate_blender_script(code)
             try:
                 compile(code, "<blender>", "exec")
@@ -4202,12 +4202,110 @@ def extract_code_block(text: str) -> str:
     return text.strip()
 
 
+# Principled BSDF inputs renamed in Blender 4.0 (still current in
+# 5.3). Coder models trained on 3.x tutorials emit the old names and
+# the build dies with KeyError — e.g. inputs["Subsurface"] on Cat's
+# Blender 5.3 (2026-12-20). Preflight rewrites these before Blender
+# ever runs; the injected set_input() helper guards the rest.
+RENAMED_PRINCIPLED_INPUTS = {
+    "Subsurface": "Subsurface Weight",
+    "Specular": "Specular IOR Level",
+    "Transmission": "Transmission Weight",
+    "Clearcoat": "Coat Weight",
+    "Clearcoat Roughness": "Coat Roughness",
+    "Sheen": "Sheen Weight",
+    "Emission": "Emission Color",
+}
+
+# Injected into every generated script (after 'import bpy') unless the
+# model defined its own. Never index inputs/nodes by name unguarded:
+# a renamed socket must degrade to a no-op, not kill the build.
+SET_INPUT_HELPER = '''
+
+def set_input(node, name, value):
+    """Set a Principled input by name, 3.x aliases included.
+    Missing/renamed inputs are a quiet no-op, never a KeyError."""
+    aliases = {"Subsurface": "Subsurface Weight",
+               "Specular": "Specular IOR Level",
+               "Transmission": "Transmission Weight",
+               "Clearcoat": "Coat Weight",
+               "Clearcoat Roughness": "Coat Roughness",
+               "Sheen": "Sheen Weight",
+               "Emission": "Emission Color"}
+    for candidate in (name, aliases.get(name, name)):
+        sock = node.inputs.get(candidate)
+        if sock is not None:
+            sock.default_value = value
+            return True
+    return False
+
+
+def principled(material):
+    """The material's Principled BSDF node, found by type —
+    node names are user-editable, types are not."""
+    for node in material.node_tree.nodes:
+        if node.type == 'BSDF_PRINCIPLED':
+            return node
+    return None
+'''
+
+
+def preflight_blender_script(code: str) -> tuple[str, list[str]]:
+    """Static-check generated bpy for renamed/removed APIs and
+    auto-patch the simple renames. Returns (patched code, notes).
+
+    Covers inputs['Old'] / inputs["Old"] / inputs.get('Old') for
+    every Principled input renamed in Blender 4.0+, then injects
+    the guarded set_input()/principled() helpers so anything the
+    regex missed degrades instead of crashing the build."""
+    notes: list[str] = []
+    for old, new in RENAMED_PRINCIPLED_INPUTS.items():
+        pattern = re.compile(
+            r"(\.inputs\s*(?:\[\s*|\.get\(\s*))(['\"])"
+            + re.escape(old) + r"\2")
+        code, count = pattern.subn(
+            lambda m: f"{m.group(1)}{m.group(2)}{new}{m.group(2)}",
+            code)
+        if count:
+            notes.append(f"renamed input {old!r} -> {new!r} "
+                         f"({count}x)")
+    if "def set_input" not in code:
+        match = re.search(r"^import bpy[^\n]*\n", code, re.M)
+        if match:
+            code = (code[:match.end()] + SET_INPUT_HELPER
+                    + code[match.end():])
+        else:
+            code = SET_INPUT_HELPER.lstrip("\n") + "\n" + code
+        notes.append("injected set_input()/principled() helpers")
+    return code, notes
+
+
+def prepare_blender_script(code: str) -> str:
+    """Preflight-patched script, ready to save/run."""
+    return preflight_blender_script(code)[0]
+
+
 BLENDER_CODE_SYSTEM = (
-    "You write Blender 4.x/5.x Python (bpy) scripts that build a small "
+    "You write Blender 5.3 Python (bpy) scripts that build a small "
     "scene from primitives. Rules: start with 'import bpy'; clear the "
     "scene first; ONLY import bpy, math, random; no file, network, or OS "
     "access; give objects materials with colours; keep it under 120 "
-    "lines; reply with ONLY a python code block, no explanation.")
+    "lines; reply with ONLY a python code block, no explanation. "
+    "BLENDER 5.3 API — Principled BSDF input names are the CURRENT "
+    "ones: 'Base Color', 'Metallic', 'Roughness', 'IOR', 'Alpha', "
+    "'Subsurface Weight', 'Subsurface Radius', 'Subsurface Scale', "
+    "'Specular IOR Level', 'Specular Tint', 'Transmission Weight', "
+    "'Coat Weight', 'Coat Roughness', 'Sheen Weight', 'Sheen Color', "
+    "'Emission Color', 'Emission Strength'. The Blender 3.x names "
+    "'Subsurface', 'Specular', 'Transmission', 'Clearcoat', 'Sheen' "
+    "and 'Emission' DO NOT EXIST and crash with KeyError — never use "
+    "them. NEVER index node.inputs[...] or node_tree.nodes[...] by "
+    "name without a .get() guard. A helper is auto-injected into "
+    "your script: set_input(node, name, value) sets an input safely "
+    "(missing sockets are a no-op) and principled(material) returns "
+    "the Principled node by type — use those for every material "
+    "setting, e.g. bsdf = principled(mat); "
+    "set_input(bsdf, 'Subsurface Weight', 0.5).")
 
 
 def choose_model(models: list[str], kind: str, cfg: dict) -> str | None:
@@ -4266,6 +4364,48 @@ def vision_ask(image_path: str, question: str, model: str = "moondream",
     return (data.get("message") or {}).get("content") or "(no answer)"
 
 
+def _blender_self_heal(code_text: str, log: str,
+                       brain) -> str | None:
+    """Feed a failed build's traceback + script back to the coder
+    and return a corrected script, or None if it can't produce a
+    valid one. The fix is preflight-patched and safety-checked
+    exactly like a fresh generation — self-heal never bypasses
+    the guards."""
+    if brain is None or getattr(brain, "llm_code", None) is None:
+        return None
+    traceback_tail = "\n".join(log.splitlines()[-30:])
+    prompt = (
+        "This Blender 5.3 script crashed. Fix ONLY what the "
+        "traceback indicts, keep the scene otherwise identical, "
+        "and return the FULL corrected script. Remember current "
+        "Principled input names ('Subsurface Weight', 'Specular "
+        "IOR Level', 'Transmission Weight', 'Coat Weight', "
+        "'Sheen Weight', 'Emission Color') and use the injected "
+        "set_input()/principled() helpers instead of indexing "
+        "inputs/nodes by name.\n\nTraceback (tail):\n"
+        f"{traceback_tail}\n\nScript:\n{code_text}")
+    try:
+        generated = brain.llm_code(prompt,
+                                   system=BLENDER_CODE_SYSTEM)
+    except TypeError:
+        try:
+            generated = brain.llm_code(prompt)
+        except Exception:
+            return None
+    except Exception:
+        return None
+    if not generated:
+        return None
+    code = prepare_blender_script(extract_code_block(generated))
+    if validate_blender_script(code):
+        return None
+    try:
+        compile(code, "<blender>", "exec")
+    except SyntaxError:
+        return None
+    return code
+
+
 def blender_build_script(script: Path, label: str,
                          spec: dict | None = None,
                          image: str | None = None,
@@ -4284,6 +4424,13 @@ def blender_build_script(script: Path, label: str,
     if problems:
         return Reply("Script blocked by safety check: "
                      + "; ".join(problems), mood="think")
+    # Preflight even scripts already on disk (generated before the
+    # rename patch existed — Cat's crashed build.py is one).
+    code_text, preflight_notes = preflight_blender_script(code_text)
+    notes = []
+    if preflight_notes:
+        notes.append("Preflight patched the script: "
+                     + "; ".join(preflight_notes) + ".")
 
     def run_once(code: str, tag: str):
         stamp = time.strftime("%Y%m%d-%H%M%S")
@@ -4306,16 +4453,50 @@ def blender_build_script(script: Path, label: str,
 
     out, code, log = run_once(code_text, "freeform")
     preview = out / "preview.png"
+    # Self-heal: a crashed build feeds its traceback + script back
+    # to the coder and retries up to twice before Cat sees a
+    # failure. The status pill names the attempt, so a retry
+    # never looks like a hang or a silent second build.
+    heal_attempt = 0
+    can_heal = brain is not None and \
+        getattr(brain, "llm_code", None) is not None
+    while can_heal and (code != 0 or not preview.exists()) \
+            and heal_attempt < 2:
+        heal_attempt += 1
+        with STATUS.task(
+                "building",
+                f"{label} (fix attempt {heal_attempt})"):
+            STATUS.heartbeat(
+                f"coder fixing crash {heal_attempt}/2")
+            fixed = _blender_self_heal(code_text, log, brain)
+            if not fixed:
+                notes.append(
+                    f"Self-heal attempt {heal_attempt}: coder "
+                    "couldn't produce a valid fix.")
+                break
+            code_text = fixed
+            STATUS.heartbeat(
+                f"rebuilding, fix attempt {heal_attempt}")
+            out, code, log = run_once(
+                code_text, f"heal{heal_attempt}")
+            preview = out / "preview.png"
+        if code == 0 and preview.exists():
+            notes.append(
+                f"First build crashed; self-heal fix attempt "
+                f"{heal_attempt} rendered clean.")
     if code != 0 or not preview.exists():
         _proof.write_job(job_path, {
             "stage": "failed", "subject": subject or label,
             "spec": spec, "image": image,
             "script": str(script), "out": str(out),
             "log_tail": "\n".join(log.splitlines()[-6:])})
-        return Reply("Blender build failed. Last lines:\n"
+        healed = (f" (after {heal_attempt} self-heal "
+                  f"attempt{'s' if heal_attempt != 1 else ''})"
+                  if heal_attempt else "")
+        return Reply(f"Blender build failed{healed}. "
+                     "Last lines:\n"
                      + "\n".join(log.splitlines()[-6:]),
                      mood="think")
-    notes = []
     # Self-check vs blueprint spec + one fix iteration.
     if spec:
         check = _blueprint_self_check(preview, spec, brain)
@@ -4404,7 +4585,7 @@ def _blueprint_fix_iteration(code_text: str, spec: dict,
         return None
     if not generated:
         return None
-    code = extract_code_block(generated)
+    code = prepare_blender_script(extract_code_block(generated))
     if validate_blender_script(code):
         return None
     try:
