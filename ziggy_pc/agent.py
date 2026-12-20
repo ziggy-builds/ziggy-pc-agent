@@ -850,6 +850,15 @@ class Brain:
                          action={"kind": "create_repo",
                                  "target": m.group(1),
                                  "label": f"Create repo {m.group(1)}"})
+        if t in ("rebuild nova 3d", "hunyuan", "hunyuan3d",
+                 "rebuild my model", "new 3d model"):
+            return Reply("Rebuild my 3D model with Hunyuan3D-2.1 "
+                         "on your GPU? First run downloads ComfyUI, "
+                         "PyTorch and 7.4 GB of weights — a while. "
+                         "Keep this window open.", mood="think",
+                         confirm=True,
+                         action={"kind": "hunyuan",
+                                 "label": "Hunyuan3D rebuild"})
         if t in ("upgrade brain", "qwen brain", "install qwen",
                  "better brain"):
             return Reply("Pull qwen3:8b (chat, 5.2 GB) + "
@@ -1024,6 +1033,8 @@ def execute_action(action: dict, memory: Memory) -> Reply | None:
         return blender_build_script(Path(action["target"]), action["label"])
     if kind == "tool_install":
         return tool_install(action["target"])
+    if kind == "hunyuan":
+        return hunyuan_rebuild()
     if kind == "upgrade_brain":
         return upgrade_brain()
     if kind == "github_login":
@@ -1569,3 +1580,170 @@ def upgrade_brain() -> Reply:
     return Reply("Qwen brain installed: " + ", ".join(pulled) +
                  ". Restart me and I think with qwen3:8b, code "
                  "with qwen2.5-coder.", mood="happy")
+
+
+# ---------------------------------------------------------------------------
+# Hunyuan3D-2.1 rebuild on Cat's GPU (ComfyUI native shape stage)
+# ---------------------------------------------------------------------------
+
+def _gpu_vram_gb() -> tuple[str, float]:
+    try:
+        out = subprocess.run(
+            ["nvidia-smi", "--query-gpu=name,memory.total",
+             "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=15).stdout.strip()
+        name, mib = out.split(",")
+        return name.strip(), int(mib) / 1024
+    except Exception:
+        return "unknown GPU", 0.0
+
+
+def hunyuan_rebuild() -> Reply:
+    """Set up ComfyUI + Hunyuan3D-2.1 and generate Nova's shape GLB."""
+    name, vram = _gpu_vram_gb()
+    if vram and vram < 8:
+        return Reply(f"Your {name} has {vram:.0f} GB VRAM — "
+                     "Hunyuan3D-2.1 shape needs ~10 GB. Tell Ziggy "
+                     "and we'll use the Hugging Face route instead.",
+                     mood="think")
+    root = data_dir() / "tools" / "hunyuan"
+    comfy = root / "ComfyUI"
+    venv_py = root / "venv" / "Scripts" / "python.exe"
+    try:
+        root.mkdir(parents=True, exist_ok=True)
+        # uv for a clean Python 3.12 (PC Python 3.15 has no torch)
+        uv = root / "uv.exe"
+        if not uv.exists():
+            zip_path = root / "uv.zip"
+            urllib.request.urlretrieve(
+                "https://github.com/astral-sh/uv/releases/latest/"
+                "download/uv-x86_64-pc-windows-msvc.zip", zip_path)
+            import zipfile as _zf
+            with _zf.ZipFile(zip_path) as zf:
+                zf.extractall(root)
+        if not venv_py.exists():
+            subprocess.run([str(uv), "venv", "--python", "3.12",
+                            str(root / "venv")], check=True,
+                           capture_output=True, text=True, timeout=600)
+        if not comfy.exists():
+            git = find_git() or "git"
+            subprocess.run([git, "clone", "--depth", "1",
+                            "https://github.com/comfyanonymous/"
+                            "ComfyUI.git", str(comfy)], check=True,
+                           capture_output=True, text=True, timeout=900)
+        marker = root / ".deps_done"
+        if not marker.exists():
+            subprocess.run(
+                [str(uv), "pip", "install", "--python", str(venv_py),
+                 "torch", "torchvision",
+                 "--index-url",
+                 "https://download.pytorch.org/whl/cu124"],
+                check=True, capture_output=True, text=True, timeout=3600)
+            subprocess.run(
+                [str(uv), "pip", "install", "--python", str(venv_py),
+                 "-r", str(comfy / "requirements.txt")],
+                check=True, capture_output=True, text=True, timeout=3600)
+            marker.write_text("done")
+        weights = (comfy / "models" / "checkpoints"
+                   / "hunyuan_3d_v2.1.safetensors")
+        if not weights.exists() or weights.stat().st_size < 7_000_000_000:
+            weights.parent.mkdir(parents=True, exist_ok=True)
+            urllib.request.urlretrieve(
+                "https://huggingface.co/Comfy-Org/Hunyuan-3D-2.1/"
+                "resolve/main/hunyuan_3d_v2.1.safetensors", weights)
+        # input image ships with the agent assets
+        src = (Path(__file__).resolve().parent.parent / "assets"
+               / "nova_fullbody_ref.png")
+        dst = comfy / "input" / "nova_fullbody_ref.png"
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(src, dst)
+        # run ComfyUI headless, submit workflow, poll history
+        proc = subprocess.Popen(
+            [str(venv_py), "main.py", "--listen", "127.0.0.1",
+             "--port", "8188"], cwd=str(comfy),
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            import time as _time
+            for _ in range(120):
+                _time.sleep(2)
+                try:
+                    urllib.request.urlopen(
+                        "http://127.0.0.1:8188/system_stats", timeout=3)
+                    break
+                except Exception:
+                    continue
+            workflow = {
+                "1": {"class_type": "ImageOnlyCheckpointLoader",
+                      "inputs": {"ckpt_name":
+                                 "hunyuan_3d_v2.1.safetensors"}},
+                "2": {"class_type": "LoadImage",
+                      "inputs": {"image": "nova_fullbody_ref.png"}},
+                "3": {"class_type": "CLIPVisionEncode",
+                      "inputs": {"clip_vision": ["1", 1],
+                                 "image": ["2", 0], "crop": "center"}},
+                "4": {"class_type": "Hunyuan3Dv2Conditioning",
+                      "inputs": {"clip_vision_output": ["3", 0]}},
+                "5": {"class_type": "EmptyLatentHunyuan3Dv2",
+                      "inputs": {"resolution": 4096, "batch_size": 1}},
+                "6": {"class_type": "KSampler",
+                      "inputs": {"model": ["1", 0],
+                                 "positive": ["4", 0],
+                                 "negative": ["4", 1],
+                                 "latent_image": ["5", 0],
+                                 "seed": 1234, "steps": 30, "cfg": 5.0,
+                                 "sampler_name": "euler",
+                                 "scheduler": "normal", "denoise": 1.0}},
+                "7": {"class_type": "VAEDecodeHunyuan3D",
+                      "inputs": {"samples": ["6", 0], "vae": ["1", 2],
+                                 "num_chunks": 8000,
+                                 "octree_resolution": 256}},
+                "8": {"class_type": "VoxelToMesh",
+                      "inputs": {"voxel": ["7", 0],
+                                 "algorithm": "surface net",
+                                 "threshold": 0.6}},
+                "9": {"class_type": "SaveGLB",
+                      "inputs": {"mesh": ["8", 0],
+                                 "filename_prefix": "nova_hunyuan"}},
+            }
+            body = json.dumps({"prompt": workflow}).encode()
+            req = urllib.request.Request(
+                "http://127.0.0.1:8188/prompt", data=body,
+                headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                prompt_id = json.loads(resp.read())["prompt_id"]
+            for _ in range(900):
+                _time.sleep(4)
+                with urllib.request.urlopen(
+                        f"http://127.0.0.1:8188/history/{prompt_id}",
+                        timeout=10) as resp:
+                    hist = json.loads(resp.read())
+                if prompt_id in hist:
+                    status = hist[prompt_id].get("status", {})
+                    if status.get("status_str") == "error":
+                        return Reply("Hunyuan3D run errored in "
+                                     "ComfyUI — tell Ziggy, logs are "
+                                     f"in {root}.", mood="think")
+                    break
+            else:
+                return Reply("Hunyuan3D is taking very long — "
+                             "check ComfyUI output folder.",
+                             mood="think")
+        finally:
+            proc.terminate()
+        out_dir = comfy / "output"
+        glbs = sorted(out_dir.rglob("nova_hunyuan*.glb"),
+                      key=lambda p: p.stat().st_mtime)
+        if not glbs:
+            return Reply("Generation finished but no GLB found in "
+                         f"{out_dir}.", mood="think")
+        final = data_dir() / "nova_hunyuan_shape.glb"
+        shutil.copyfile(glbs[-1], final)
+        return Reply(
+            f"Hunyuan3D-2.1 shape done on your {name} "
+            f"({vram:.0f} GB): {final} "
+            f"({final.stat().st_size // 1_000_000} MB). "
+            "This is the untextured shape — tell Ziggy and he'll "
+            "texture, rig and animate her.", mood="happy")
+    except Exception as exc:
+        return Reply(f"Hunyuan3D setup/run failed ({exc}). "
+                     "Tell Ziggy exactly this message.", mood="think")
