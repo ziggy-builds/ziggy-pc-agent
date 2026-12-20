@@ -124,7 +124,8 @@ class ZiggyWindow:
                               fg=CREAM, font=("Segoe UI", 10), relief="flat",
                               padx=10, pady=8)
         self.bubble.pack(fill="both", expand=True, padx=10, pady=(0, 8))
-        self.bubble.configure(state="disabled")
+        self.bubble.bind("<Key>", self._bubble_key)
+        self._add_context_menu(self.bubble, editable=False)
 
         row = tk.Frame(self.root, bg=NAVY)
         row.pack(fill="x", padx=10, pady=(0, 6))
@@ -132,6 +133,7 @@ class ZiggyWindow:
                               fg=CREAM, insertbackground=TEAL, relief="flat")
         self.entry.pack(side="left", fill="x", expand=True, ipady=6)
         self.entry.bind("<Return>", lambda e: self._send())
+        self._add_context_menu(self.entry, editable=True)
         tk.Button(row, text="Send", command=self._send, bg=TEAL, fg=NAVY,
                   font=("Segoe UI", 10, "bold"), relief="flat",
                   padx=12).pack(side="left", padx=(6, 0))
@@ -314,6 +316,58 @@ class ZiggyWindow:
             self._say(self.name, f"Autostart failed: {exc}", mood="think")
 
     # -- chat ---------------------------------------------------------------
+    def _bubble_key(self, event):
+        # read-only chat, but copy/select-all still work
+        if event.state & 0x4 and event.keysym.lower() in ("c", "a", "x"):
+            if event.keysym.lower() == "a":
+                self.bubble.tag_add("sel", "1.0", "end")
+                return "break"
+            return None  # let Ctrl+C copy the selection
+        if event.keysym in ("Left", "Right", "Up", "Down", "Prior",
+                             "Next", "Home", "End"):
+            return None
+        return "break"
+
+    def _add_context_menu(self, widget, editable: bool) -> None:
+        menu = tk.Menu(widget, tearoff=0)
+
+        def copy():
+            try:
+                text = widget.get("sel.first", "sel.last") \
+                    if isinstance(widget, tk.Text) else \
+                    widget.selection_get()
+            except tk.TclError:
+                return
+            self.root.clipboard_clear()
+            self.root.clipboard_append(text)
+
+        def paste():
+            try:
+                text = self.root.clipboard_get()
+            except tk.TclError:
+                return
+            if isinstance(widget, tk.Text):
+                widget.insert("insert", text)
+            else:
+                widget.insert("insert", text)
+
+        def select_all():
+            if isinstance(widget, tk.Text):
+                widget.tag_add("sel", "1.0", "end")
+            else:
+                widget.select_range(0, "end")
+
+        menu.add_command(label="Copy", command=copy)
+        if editable:
+            menu.add_command(label="Paste", command=paste)
+            menu.add_command(
+                label="Cut",
+                command=lambda: (copy(),
+                                 widget.delete("sel.first", "sel.last")))
+        menu.add_command(label="Select all", command=select_all)
+        widget.bind("<Button-3>",
+                    lambda e: menu.tk_popup(e.x_root, e.y_root))
+
     def _say(self, who: str, text: str, mood: str = "idle",
              preview: str | None = None) -> None:
         self.bubble.configure(state="normal")
@@ -329,7 +383,6 @@ class ZiggyWindow:
                 pass
         self.bubble.insert("end", "\n")
         self.bubble.see("end")
-        self.bubble.configure(state="disabled")
         self.mood = mood
         self.mood_until = time.time() + 4.0
         if who == self.name and self.cfg.get("voice"):
