@@ -26,7 +26,7 @@ except ImportError:  # direct script use
     from mind import Mind, facet_for
 
 APP_NAME = "ZiggyPC"
-VERSION = "4.9.3"
+VERSION = "4.9.4"
 
 KNOWN_APPS = {
     "notepad": "notepad.exe", "calculator": "calc.exe", "paint": "mspaint.exe",
@@ -410,6 +410,55 @@ _ORDINALS = {"first": 1, "second": 2, "third": 3, "fourth": 4,
              "three": 3, "four": 4, "five": 5, "six": 6}
 
 
+_PICK_VERBS = {"clone", "install", "get", "try", "fetch", "grab",
+               "pick", "choose", "select", "take", "open"}
+
+
+def _parse_number_picks(t: str):
+    """Cat picks by number: "1, 5, 3, 2", "1 5 3", "numbers 1 and 3",
+    "clone 1,3", "all of them", a bare "2".
+
+    Returns (verb, indices) where indices is a list of ints in the
+    order given, or the string "all"; None when the message is not a
+    pick at all. The whole message must be the pick (plus an optional
+    verb), so numbers inside normal chat — "build 3 trees",
+    "remind me in 20 minutes" — are never hijacked.
+    """
+    text = t.strip().strip(".!?")
+    verb = "clone"
+    m = re.match(r"(clone|install|get|try|fetch|grab|pick|choose|"
+                 r"select|take|open)\b\s*(.*)$", text)
+    if m:
+        verb, text = m.group(1), m.group(2).strip()
+    text = re.sub(r"^(the\s+)?(numbers?|picks?|options?|ones?)\s+",
+                  "", text)
+    text = re.sub(r"^#", "", text)
+    if text in ("all", "all of them", "all of those", "them all",
+                "every one", "everything"):
+        return verb, "all"
+    # Split a list: commas, "and", "&", or plain spaces.
+    tokens = [tok for tok in
+              re.split(r"[,\s]+|\band\b|&", text) if tok]
+    if not tokens:
+        return None
+    indices = []
+    for tok in tokens:
+        tok = tok.lstrip("#")
+        if tok.isdigit():
+            indices.append(int(tok))
+        elif tok in _ORDINALS:
+            indices.append(_ORDINALS[tok])
+        elif tok in ("one", "ones") and indices:
+            continue  # "clone 1 one" style trailing filler
+        else:
+            return None
+    if not indices:
+        return None
+    # A bare single number is a pick only in pick context; the caller
+    # checks a shortlist exists before acting on it.
+    return verb, indices
+
+
 def _is_self_upgrade_intent(t: str) -> bool:
     """'make you better' / 'enhance you' / 'search github ... for you'."""
     if re.search(r"\b(make|improve|enhance|upgrade|better|smarter|"
@@ -440,7 +489,9 @@ class Brain:
         self.mind = Mind(data_dir())
         self.history: list[dict] = []
         self.attached: str = ""
-        self._upgrade_picks: list[dict] = []  # last self-upgrade search
+        # Last self-upgrade shortlist; persisted so number picks
+        # still resolve after a restart/update.
+        self._upgrade_picks: list[dict] = self._load_upgrade_picks()
         self._last_reply_text: str = ""       # anti-repeat guard
 
     # -- last Blender build (survives restart, unlike chat history) ------
@@ -498,6 +549,7 @@ class Brain:
                 "in a minute and I'll rerun it for real.",
                 mood="think")
         self._upgrade_picks = picks
+        self._save_upgrade_picks()
         self.journal("Searched GitHub for self-upgrades: "
                      + ", ".join(p["name"] for p in picks))
         lines = []
@@ -521,9 +573,11 @@ class Brain:
             + "\n".join(lines)
             + f"\nMy pick is #1, {top['name']} — biggest upgrade to "
             f"my {top['area'].lower()} for the least risk. Say "
-            "“clone the second one” (or any number) and I'll ask "
-            "before cloning it into my repos — I never run cloned "
-            "code without you. “Open the first one” just shows it.",
+            "“clone the second one”, or just answer with numbers "
+            "like “1, 5, 3, 2” and I'll queue them in your order — "
+            "I ask before cloning anything into my repos, and "
+            "cloned code never runs without you. “Open the first "
+            "one” just shows it.",
             mood="happy")
 
     def _upgrade_followup(self) -> Reply:
@@ -539,9 +593,92 @@ class Brain:
             f"just pulled from GitHub: {short}"
             + (f", plus {len(picks) - 3} more above."
                if len(picks) > 3 else ".")
-            + " Pick one by number — “clone the second one” — or "
-            "say “search again” and I'll rerun it fresh.",
+            + " Pick by number — “clone the second one”, or just "
+            "“1, 5, 3, 2” — or say “search again” and I'll rerun "
+            "it fresh.",
             mood="happy")
+
+    def _load_upgrade_picks(self) -> list[dict]:
+        try:
+            data = json.loads((data_dir() / "upgrade_picks.json")
+                              .read_text(encoding="utf-8"))
+            picks = [p for p in data
+                     if isinstance(p, dict) and p.get("name")
+                     and p.get("url")]
+            return picks[:12]
+        except Exception:
+            return []
+
+    def _save_upgrade_picks(self) -> None:
+        try:
+            folder = data_dir()
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / "upgrade_picks.json").write_text(
+                json.dumps(self._upgrade_picks), encoding="utf-8")
+        except Exception:
+            pass
+
+    def _upgrade_picks_reply(self, verb: str, indices) -> Reply:
+        """Number picks against the cached shortlist, in Cat's order.
+
+        "1, 5, 3, 2" acknowledges each by name and queues one batch
+        confirm; cloning then runs sequentially with a per-repo
+        report. Cloned code still never runs without Cat.
+        """
+        picks = self._upgrade_picks
+        if not picks:
+            return Reply(
+                "Those numbers need a shortlist to pick from, and I "
+                "don't have one yet — say \u201csearch github for "
+                "anything that would make you better\u201d and I'll "
+                "pull real candidates for my memory, voice, vision, "
+                "Blender, hands and personality, then you can answer "
+                "with numbers like \u201c1, 5, 3, 2\u201d.",
+                mood="think")
+        if indices == "all":
+            indices = list(range(1, len(picks) + 1))
+        chosen, invalid, seen = [], [], set()
+        for i in indices:
+            if i in seen:
+                continue
+            seen.add(i)
+            if 1 <= i <= len(picks):
+                chosen.append((i, picks[i - 1]))
+            else:
+                invalid.append(i)
+        if not chosen:
+            return Reply(
+                f"My shortlist only has {len(picks)} — pick 1 to "
+                f"{len(picks)}, like \u201c1, 3\u201d.", mood="think")
+        names = ", ".join(f"#{i} {p['name']} ({p['area'].lower()})"
+                          for i, p in chosen)
+        note = (f" (#{', #'.join(str(i) for i in invalid)} isn't on "
+                f"the list — skipped)" if invalid else "")
+        if verb == "open":
+            lines = "\n".join(f"#{i} {p['name']} — {p['url']}"
+                              for i, p in chosen)
+            return Reply(f"Your picks, in order: {names}.{note}\n"
+                         + lines, mood="happy")
+        if len(chosen) == 1:
+            i, p = chosen[0]
+            return Reply(
+                f"Got it — #{i}: {p['name']}.{note} Clone it into "
+                f"my repos folder? It would give me {p['gives']}. "
+                "I'll show you its setup steps after — cloned code "
+                "never runs without you.",
+                mood="think", confirm=True,
+                action={"kind": "git_clone", "target": p["name"],
+                        "label": f"clone {p['name']}"})
+        return Reply(
+            f"Got it — {len(chosen)} picks, in your order: "
+            f"{names}.{note}\nClone all {len(chosen)} into my "
+            "repos folder, one after another? I'll report each one "
+            "as it lands, and cloned code never runs without you.",
+            mood="think", confirm=True,
+            action={"kind": "git_clone_batch",
+                    "target": [p["name"] for _, p in chosen],
+                    "label": "clone " + ", ".join(
+                        p["name"] for _, p in chosen)})
 
     def _upgrade_pick_reply(self, index: int, verb: str) -> Reply:
         picks = self._upgrade_picks
@@ -798,6 +935,17 @@ class Brain:
         if m and m.group(1) in _ORDINALS and self._upgrade_picks:
             return self._upgrade_pick_reply(_ORDINALS[m.group(1)],
                                             "about")
+        # Number picks: Cat answers lists with "1, 5, 3, 2". A bare
+        # list only counts when a shortlist exists (or is clearly a
+        # list, so she can explain instead of chatting past it);
+        # verb-led picks ("clone 1,3") always route here.
+        parsed = _parse_number_picks(t)
+        if parsed:
+            verb, indices = parsed
+            verb_led = t.split()[0].strip(",") in _PICK_VERBS
+            multi = indices == "all" or len(indices) > 1
+            if self._upgrade_picks or verb_led or multi:
+                return self._upgrade_picks_reply(verb, indices)
         if _is_self_upgrade_intent(t):
             return self._self_upgrade_search()
 
@@ -1030,6 +1178,14 @@ class Brain:
                                              "label": child.name})
             return Reply(f"No project folder matching “{needle}” in "
                          "Documents/Desktop/Downloads.", mood="think")
+
+        if t in ("open repos", "open my repos", "open the repos"):
+            folder = data_dir() / "repos"
+            folder.mkdir(parents=True, exist_ok=True)
+            return Reply("Opening my repos folder…", mood="happy",
+                         confirm=True,
+                         action={"kind": "open_path", "target": str(folder),
+                                 "label": "repos"})
 
         if t in ("open builds", "open blender builds"):
             folder = data_dir() / "blender_builds"
@@ -1605,6 +1761,25 @@ def git_clone(repo: str, memory: Memory) -> Reply:
                          "label": dest.name})
 
 
+def git_clone_batch(repos: list[str], memory: Memory) -> Reply:
+    """Clone Cat's number picks sequentially, report each one."""
+    lines, ok = [], 0
+    for repo in repos:
+        result = git_clone(repo, memory)
+        first = result.text.splitlines()[0] if result.text else repo
+        if first.startswith(("Cloned", "Already have")):
+            ok += 1
+            lines.append(f"✅ {repo} — {first}")
+        else:
+            lines.append(f"❌ {repo} — {first}")
+    return Reply(
+        f"Cloned {ok} of {len(repos)} picks into my repos folder:\n"
+        + "\n".join(lines)
+        + "\nNothing runs without you — say “open repos” to look, "
+        "or ask me about any of them and I'll read its setup steps.",
+        mood="happy" if ok else "think")
+
+
 def git_commit(message: str, push: bool, memory: Memory) -> Reply:
     git = find_git()
     repo = memory.facts.get("last_repo")
@@ -1632,6 +1807,8 @@ def execute_action(action: dict, memory: Memory) -> Reply | None:
         return blender_build(action["target"], action.get("color"))
     if kind == "git_clone":
         return git_clone(action["target"], memory)
+    if kind == "git_clone_batch":
+        return git_clone_batch(list(action["target"]), memory)
     if kind == "git_commit":
         return git_commit(action["message"], action.get("push", False), memory)
     if kind == "blender_freeform":

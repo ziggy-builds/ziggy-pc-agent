@@ -865,7 +865,8 @@ class ZiggyWindow:
                 "Ziggy PC", f"{action['label']} — go?"):
             self._say(self.name, "Okay, staying put.", mood="idle")
             return
-        if kind in ("blender_build", "git_clone", "git_commit",
+        if kind in ("blender_build", "git_clone", "git_clone_batch",
+                    "git_commit",
                     "blender_freeform", "self_update", "tool_install",
                     "render_anim", "create_repo", "github_login", "upgrade_brain", "hunyuan", "install_voice",
                     "install_expressive_voice"):

@@ -169,3 +169,18 @@ summarises it instead of repeating, and "clone the second one" /
 "open the first one" resolve by number through the usual
 confirm-before-clone flow. An anti-repeat guard regenerates or
 acknowledges any reply that would otherwise be sent twice verbatim.
+
+### v4.9.4: number picks — "1, 5, 3, 2" just works
+
+Cat answers ranked lists with numbers, and Nova replied "you're
+speaking in code" to "1, 5, 3, 2". Number picks now resolve against
+the cached self-upgrade shortlist in his order: "1, 5, 3, 2", "1 5 3",
+"numbers 1 and 3", "clone 1,3", "all of them", or a bare "2". She
+acknowledges each pick by name, asks once, then clones them
+sequentially into her repos folder with a per-repo ✅/❌ report —
+cloned code still never runs without Cat. Out-of-range numbers are
+named and skipped; with no shortlist she explains and offers the
+search. Numbers inside normal chat ("build 3 trees") are not picks.
+The shortlist now persists to disk (`upgrade_picks.json`), so picks
+still resolve after a restart or update. "Open repos" shows the
+cloned folder.

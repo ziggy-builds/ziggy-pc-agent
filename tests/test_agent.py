@@ -526,6 +526,106 @@ class SelfUpgradeSearchTests(unittest.TestCase):
         self.assertEqual(names.count("fresh/mit"), 1)
         self.assertNotIn("dead/repo", names)
 
+    def _brain_with_picks(self, name="picks.json"):
+        brain = Brain(Memory(Path(os.environ["ZIGGY_PC_HOME"]) / name))
+        brain._upgrade_picks = [
+            {"name": f"acme/{area}-kit", "stars": 100, "desc": "",
+             "url": f"https://github.com/acme/{area}-kit",
+             "license": "MIT", "pushed_at": "2026-12-01",
+             "area": area.title(), "gives": f"better {area}"}
+            for area in ("hands", "persona", "memory", "vision",
+                         "voice", "blender")]
+        return brain
+
+    def test_number_picks_comma_list_in_cat_order(self):
+        # Cat answered the ranked list with "1, 5, 3, 2" and Nova
+        # replied "you're speaking in code". Picks resolve by name,
+        # in his order, behind one batch confirm.
+        brain = self._brain_with_picks()
+        reply = brain.handle("1, 5, 3, 2")
+        self.assertTrue(reply.confirm)
+        self.assertEqual(reply.action["kind"], "git_clone_batch")
+        self.assertEqual(reply.action["target"],
+                         ["acme/hands-kit", "acme/voice-kit",
+                          "acme/memory-kit", "acme/persona-kit"])
+        for name in reply.action["target"]:
+            self.assertIn(name, reply.text)
+        self.assertNotIn("speaking in code", reply.text)
+
+    def test_number_pick_variants(self):
+        from ziggy_pc.agent import _parse_number_picks
+        self.assertEqual(_parse_number_picks("1, 5, 3, 2"),
+                         ("clone", [1, 5, 3, 2]))
+        self.assertEqual(_parse_number_picks("1 5 3"),
+                         ("clone", [1, 5, 3]))
+        self.assertEqual(_parse_number_picks("numbers 1 and 3"),
+                         ("clone", [1, 3]))
+        self.assertEqual(_parse_number_picks("clone 1,3"),
+                         ("clone", [1, 3]))
+        self.assertEqual(_parse_number_picks("2"), ("clone", [2]))
+        self.assertEqual(_parse_number_picks("all of them"),
+                         ("clone", "all"))
+        self.assertEqual(_parse_number_picks("#4"), ("clone", [4]))
+        brain = self._brain_with_picks("picks2.json")
+        single = brain.handle("2")
+        self.assertEqual(single.action["kind"], "git_clone")
+        self.assertEqual(single.action["target"], "acme/persona-kit")
+        every = brain.handle("all of them")
+        self.assertEqual(len(every.action["target"]), 6)
+        # Out-of-range picks are named and skipped, valid ones queue.
+        mixed = brain.handle("1, 9, 3")
+        self.assertEqual(mixed.action["target"],
+                         ["acme/hands-kit", "acme/memory-kit"])
+        self.assertIn("#9", mixed.text)
+
+    def test_number_picks_no_shortlist_explains(self):
+        brain = self._brain_with_picks("picks3.json")
+        brain._upgrade_picks = []
+        reply = brain.handle("1, 5, 3, 2")
+        self.assertIsNone(reply.action)
+        self.assertIn("search github", reply.text)
+        self.assertIn("1, 5, 3, 2", reply.text)
+
+    def test_numbers_in_normal_chat_not_hijacked(self):
+        from ziggy_pc.agent import _parse_number_picks
+        for text in ("build 3 trees", "remind me in 20 minutes",
+                     "make 2 blender dinos", "level 5 please"):
+            self.assertIsNone(_parse_number_picks(text), text)
+        brain = self._brain_with_picks("picks4.json")
+        brain.llm = lambda *a, **k: "chat answer"
+        reply = brain.handle("build 3 trees")
+        self.assertNotIn("git_clone", str(reply.action))
+
+    def test_batch_clone_reports_each_repo(self):
+        import ziggy_pc.agent as A
+        brain = self._brain_with_picks("picks5.json")
+        results = {
+            "acme/hands-kit": A.Reply("Cloned acme/hands-kit to X"),
+            "acme/voice-kit": A.Reply("Clone failed:\nboom"),
+            "acme/memory-kit": A.Reply("Already have it: Y"),
+        }
+        orig = A.git_clone
+        A.git_clone = lambda repo, memory: results[repo]
+        try:
+            reply = A.execute_action(
+                {"kind": "git_clone_batch",
+                 "target": list(results)}, brain.memory)
+        finally:
+            A.git_clone = orig
+        self.assertIn("2 of 3", reply.text)
+        self.assertIn("✅ acme/hands-kit", reply.text)
+        self.assertIn("❌ acme/voice-kit", reply.text)
+
+    def test_shortlist_persists_across_restart(self):
+        brain = self._brain_with_picks("picks6.json")
+        brain._save_upgrade_picks()
+        reloaded = Brain(Memory(
+            Path(os.environ["ZIGGY_PC_HOME"]) / "picks6.json"))
+        reply = reloaded.handle("1, 5, 3, 2")
+        self.assertEqual(reply.action["target"],
+                         ["acme/hands-kit", "acme/voice-kit",
+                          "acme/memory-kit", "acme/persona-kit"])
+
     def test_anti_repeat_regenerates_then_acknowledges(self):
         brain = Brain(Memory(Path(os.environ["ZIGGY_PC_HOME"]) / "mr.json"))
         answers = iter(["same canned line", "same canned line",
