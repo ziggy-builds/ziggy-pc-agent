@@ -97,12 +97,14 @@ class ZiggyWindow:
         self.images = self.skins[self.cfg["skin"]]
         import zipfile
         for pack in ("anim", "anim2d"):
-            if not (ASSETS / pack).exists() and \
-                    (ASSETS / f"{pack}.zip").exists():
+            if (ASSETS / f"{pack}.zip").exists() and (
+                    not (ASSETS / pack).exists() or
+                    (ASSETS / f"{pack}.zip").stat().st_mtime >
+                    (ASSETS / pack).stat().st_mtime):
                 with zipfile.ZipFile(ASSETS / f"{pack}.zip") as zf:
                     zf.extractall(ASSETS)
         self.anim = {}
-        pack = "anim" if self.cfg.get("anim3d") else "anim2d"
+        pack = "anim2d" if self.cfg.get("anim2d") else "anim"
         for state in ("idle", "talk"):
             frames = [tk.PhotoImage(file=str(f)).subsample(2, 2)
                       for f in sorted((ASSETS / pack).glob(
