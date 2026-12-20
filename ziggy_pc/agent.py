@@ -833,8 +833,15 @@ class Brain:
             self.config["github_token"] = m.group(1)
             return Reply("Token saved on this PC. Say “my github” "
                          "to test the login.", mood="happy")
-        if t in ("github login", "login github", "github account",
-                 "my github"):
+        if t in ("github login", "login github"):
+            return Reply("I'll open GitHub's device login in your "
+                         "browser — sign in as ziggy-builds (or your "
+                         "own account) and approve the code I show "
+                         "you. No token copying.", mood="think",
+                         confirm=True,
+                         action={"kind": "github_login",
+                                 "label": "GitHub device login"})
+        if t in ("github account", "my github"):
             return github_account(self.config)
         m = re.match(r"create repo ([\w.-]+)", t)
         if m:
@@ -1009,6 +1016,8 @@ def execute_action(action: dict, memory: Memory) -> Reply | None:
         return blender_build_script(Path(action["target"]), action["label"])
     if kind == "tool_install":
         return tool_install(action["target"])
+    if kind == "github_login":
+        return github_device_login()
     if kind == "create_repo":
         return create_repo(action["target"])
     if kind == "render_anim":
@@ -1452,3 +1461,68 @@ def disk_info() -> str:
         except Exception:
             continue
     return "\n".join(lines) or "Couldn't read disk info."
+
+
+def _ensure_gh() -> Path | None:
+    """Download GitHub CLI (official cli/cli release) if missing."""
+    import zipfile as _zf
+    folder = data_dir() / "tools" / "gh"
+    exe = next(folder.rglob("gh.exe"), None) if folder.exists() else None
+    if exe:
+        return exe
+    try:
+        req = urllib.request.Request(
+            "https://api.github.com/repos/cli/cli/releases/latest",
+            headers={"User-Agent": "nova-pc"})
+        with urllib.request.urlopen(req, timeout=25) as resp:
+            release = json.loads(resp.read().decode())
+        asset = next(a for a in release["assets"]
+                     if a["name"].endswith("windows_amd64.zip"))
+        folder.mkdir(parents=True, exist_ok=True)
+        zip_path = folder / "gh.zip"
+        urllib.request.urlretrieve(asset["browser_download_url"], zip_path)
+        with _zf.ZipFile(zip_path) as zf:
+            zf.extractall(folder)
+        return next(folder.rglob("gh.exe"), None)
+    except Exception:
+        return None
+
+
+def github_device_login() -> Reply:
+    """gh auth login --web: Cat approves a code, token stays on PC."""
+    gh = _ensure_gh()
+    if not gh:
+        return Reply("Couldn't download GitHub CLI. Check connection "
+                     "and try “github login” again.", mood="think")
+    try:
+        proc = subprocess.Popen(
+            [str(gh), "auth", "login", "--hostname", "github.com",
+             "--git-protocol", "https", "--web",
+             "--scopes", "repo,workflow"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, text=True)
+        out, _ = proc.communicate(input="\n", timeout=600)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        return Reply("GitHub login timed out — say “github login” "
+                     "to retry.", mood="think")
+    except Exception as exc:
+        return Reply(f"GitHub login failed ({exc}).", mood="think")
+    try:
+        token = subprocess.run([str(gh), "auth", "token"],
+                               capture_output=True, text=True,
+                               timeout=30).stdout.strip()
+    except Exception:
+        token = ""
+    if not token:
+        return Reply("Login didn't complete. GitHub CLI said: "
+                     + out.strip()[-300:], mood="think")
+    cfg_file = data_dir() / "config.json"
+    try:
+        cfg = json.loads(cfg_file.read_text())
+    except Exception:
+        cfg = {}
+    cfg["github_token"] = token
+    cfg_file.write_text(json.dumps(cfg, indent=2))
+    return Reply("GitHub login saved on this PC. Say “my github” "
+                 "to verify.", mood="happy")

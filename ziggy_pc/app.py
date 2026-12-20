@@ -435,7 +435,7 @@ class ZiggyWindow:
             return
         if kind in ("blender_build", "git_clone", "git_commit",
                     "blender_freeform", "self_update", "tool_install",
-                    "render_anim", "create_repo"):
+                    "render_anim", "create_repo", "github_login"):
             self._say(self.name, "Working on it…", mood="think")
             self.mood, self.mood_until = "think", time.time() + 900
 
