@@ -1658,20 +1658,32 @@ def hunyuan_rebuild() -> Reply:
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(src, dst)
         # run ComfyUI headless, submit workflow, poll history
+        log_file = open(root / "comfyui.log", "w", encoding="utf-8",
+                        errors="replace")
         proc = subprocess.Popen(
             [str(venv_py), "main.py", "--listen", "127.0.0.1",
              "--port", "8188"], cwd=str(comfy),
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            stdout=log_file, stderr=subprocess.STDOUT)
         try:
             import time as _time
-            for _ in range(120):
+            ready = False
+            for _ in range(180):
+                if proc.poll() is not None:
+                    break
                 _time.sleep(2)
                 try:
                     urllib.request.urlopen(
                         "http://127.0.0.1:8188/system_stats", timeout=3)
+                    ready = True
                     break
                 except Exception:
                     continue
+            if not ready:
+                log_file.flush()
+                tail = (root / "comfyui.log").read_text(
+                    encoding="utf-8", errors="replace")[-1200:]
+                return Reply("ComfyUI didn't start. Log tail:\n"
+                             + tail, mood="think")
             workflow = {
                 "1": {"class_type": "ImageOnlyCheckpointLoader",
                       "inputs": {"ckpt_name":
