@@ -767,6 +767,17 @@ class Brain:
                          + f"\nSay “clone {results[0]['name']}” to fetch "
                            "the first.", mood="happy")
 
+        if t in ("nova 3d", "open nova 3d", "show nova 3d", "nova model"):
+            blend = Path(__file__).resolve().parent.parent / "assets" \
+                / "nova_3d.blend"
+            return Reply("Opening my 3D model in Blender — rigged, "
+                         "poseable, purple streak and all. "
+                         "(Built with MPFB2 from GitHub.)",
+                         mood="happy", confirm=True,
+                         action={"kind": "open_path",
+                                 "target": str(blend),
+                                 "label": "Nova 3D model"})
+
         # free chat: local LLM if wired, else honest offline fallback
         if self.llm is not None:
             try:
@@ -1155,6 +1166,12 @@ GITHUB_TOOLS = {
         "purpose": "Full Godot 4 engine control for Hatchling dev",
         "setup": "Node.js MCP server; set GODOT_PATH to your Godot exe. "
                  "Read the repo README first."},
+    "mpfb": {
+        "repo": "makehumancommunity/mpfb2",
+        "purpose": "MakeHuman human generator for Blender - the tool "
+                   "Nova's realistic 3D body was built with",
+        "setup": "Blender extension: zip src/mpfb, install via "
+                 "Edit > Preferences > Extensions. Output is CC0."},
     "whisper-cpp": {
         "repo": "ggml-org/whisper.cpp",
         "purpose": "Whisper speech recognition in C/C++, no Python",
