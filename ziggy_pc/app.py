@@ -95,6 +95,17 @@ class ZiggyWindow:
         if self.cfg.get("skin") not in self.skins:
             self.cfg["skin"] = "ziggy" if "ziggy" in self.skins else "nova"
         self.images = self.skins[self.cfg["skin"]]
+        if not (ASSETS / "anim").exists() and (ASSETS / "anim.zip").exists():
+            import zipfile
+            with zipfile.ZipFile(ASSETS / "anim.zip") as zf:
+                zf.extractall(ASSETS)
+        self.anim = {}
+        for state in ("idle", "talk"):
+            frames = [tk.PhotoImage(file=str(f)).subsample(2, 2)
+                      for f in sorted((ASSETS / "anim").glob(
+                          f"{state}_*.png"))]
+            if frames:
+                self.anim[state] = frames
 
         self.canvas = tk.Canvas(self.root, width=360, height=210, bg=NAVY,
                                 highlightthickness=0)
@@ -418,7 +429,8 @@ class ZiggyWindow:
             self._say(self.name, "Okay, staying put.", mood="idle")
             return
         if kind in ("blender_build", "git_clone", "git_commit",
-                    "blender_freeform", "self_update", "tool_install"):
+                    "blender_freeform", "self_update", "tool_install",
+                    "render_anim"):
             self._say(self.name, "Working on it…", mood="think")
             self.mood, self.mood_until = "think", time.time() + 900
 
@@ -448,7 +460,11 @@ class ZiggyWindow:
         state = self.mood if now < self.mood_until else "idle"
         if state == "idle" and int(now * 2) % 9 == 0:
             state = "blink"
-        if state in self.images:
+        if self.cfg.get("skin") == "nova" and state in self.anim:
+            frames = self.anim[state]
+            img = frames[int(now * 10) % len(frames)]
+            self.canvas.itemconfigure(self.sprite, image=img)
+        elif state in self.images:
             self.canvas.itemconfigure(self.sprite, image=self.images[state])
         bob = math.sin(now * 2.2) * 5
         self.canvas.coords(self.sprite, 180, 105 + bob)

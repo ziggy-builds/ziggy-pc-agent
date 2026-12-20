@@ -767,6 +767,14 @@ class Brain:
                          + f"\nSay “clone {results[0]['name']}” to fetch "
                            "the first.", mood="happy")
 
+        if t in ("render animation", "render my animation", "gpu render",
+                 "use my gpu", "render on my gpu", "animate nova"):
+            return Reply("Rendering my idle + talk loops on your GPU "
+                         "through your Blender — a few minutes, then "
+                         "I'll wear them in this window.",
+                         mood="think", confirm=True,
+                         action={"kind": "render_anim",
+                                 "label": "GPU animation render"})
         if t in ("nova 3d", "open nova 3d", "show nova 3d", "nova model"):
             blend = Path(__file__).resolve().parent.parent / "assets" \
                 / "nova_3d.blend"
@@ -933,6 +941,8 @@ def execute_action(action: dict, memory: Memory) -> Reply | None:
         return blender_build_script(Path(action["target"]), action["label"])
     if kind == "tool_install":
         return tool_install(action["target"])
+    if kind == "render_anim":
+        return render_animation()
     if kind == "self_update":
         root = Path(__file__).resolve().parent.parent
         return self_update(action["target"], root)
@@ -1211,3 +1221,32 @@ def tool_install(name: str) -> Reply:
                  mood="happy",
                  action={"kind": "open_path", "target": str(dest),
                          "label": name})
+
+
+def render_animation() -> Reply:
+    """Render Nova's idle/talk loops with the local Blender + GPU."""
+    exe = find_blender()
+    if not exe:
+        return Reply("Blender isn't on this PC yet — say “install "
+                     "blender” first.", mood="think")
+    root = Path(__file__).resolve().parent.parent
+    blend = root / "assets" / "nova_3d.blend"
+    script = root / "blender" / "animate_nova.py"
+    env = dict(os.environ, NOVA_GPU="1")
+    try:
+        run = subprocess.run(
+            [exe, "-b", str(blend), "-noaudio", "--python", str(script)],
+            capture_output=True, text=True, timeout=1800, env=env)
+    except subprocess.TimeoutExpired:
+        return Reply("GPU render timed out after 30 minutes — check "
+                     "assets/anim for partial frames.", mood="think")
+    out = run.stdout + run.stderr
+    frames = out.count("FRAME ")
+    gpu = next((ln for ln in out.splitlines() if ln.startswith("GPU ")),
+               "CPU (no GPU backend found)")
+    if frames:
+        return Reply(f"Done — {frames} frames rendered on {gpu}. "
+                     "Restart me and I'll be animated: idle loop when "
+                     "quiet, talk loop when I speak.", mood="happy")
+    return Reply("Render produced no frames. Blender said: "
+                 + out.strip()[-300:], mood="think")
