@@ -25,7 +25,7 @@ except ImportError:  # direct script use
     from mind import Mind, facet_for
 
 APP_NAME = "ZiggyPC"
-VERSION = "4.9.1"
+VERSION = "4.9.2"
 
 KNOWN_APPS = {
     "notepad": "notepad.exe", "calculator": "calc.exe", "paint": "mspaint.exe",
@@ -2215,13 +2215,14 @@ def voice_status() -> str:
     try:
         tail = (data_dir() / "voice_server.log").read_text(
             encoding="utf-8", errors="ignore").strip().splitlines()
-        interesting = [ln for ln in tail[-30:]
+        interesting = [ln.strip() for ln in tail[-60:]
                        if any(w in ln.lower() for w in
                               ("error", "traceback", "exception",
-                               "failed", "cuda", "memory"))]
+                               "failed", "cuda", "memory", "perth",
+                               "pkg_resources", "file \""))]
         if interesting:
             lines.append("Chatterbox log tail: "
-                         + " | ".join(interesting[-3:])[:400])
+                         + " | ".join(interesting[-6:])[:900])
     except Exception:
         pass
     return "\n".join(lines)
@@ -2266,8 +2267,15 @@ def install_expressive_voice() -> Reply:
     try:
         # A venv python existing doesn't mean the install finished; if
         # chatterbox doesn't import, (re)run the package installs.
+        # The probe must check the watermarker too: perth swallows its
+        # ImportError (pkg_resources, dropped by setuptools>=81) and sets
+        # PerthImplicitWatermarker=None, so imports pass while Turbo dies
+        # calling None. A venv in that state needs the repair install.
         importable = py.exists() and subprocess.run(
-            [str(py), "-c", "import chatterbox, torch, torchaudio"],
+            [str(py), "-c",
+             "import chatterbox, torch, torchaudio, perth; "
+             "assert perth.PerthImplicitWatermarker is not None, "
+             "'perth watermarker None (pkg_resources)'"],
             capture_output=True, timeout=300,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         ).returncode == 0
@@ -2291,7 +2299,11 @@ def install_expressive_voice() -> Reply:
                     check=True, timeout=3600)
             subprocess.run(
                 [str(uv), "pip", "install", "--python", str(py),
-                 "chatterbox-tts==0.1.7", "soundfile"],
+                 "chatterbox-tts==0.1.7", "soundfile",
+                 # perth (watermarker) imports pkg_resources, dropped by
+                 # setuptools>=81; without it PerthImplicitWatermarker is
+                 # None and Turbo dies "NoneType not callable" (#198).
+                 "setuptools<81"],
                 check=True, timeout=3600)
         if not ref.exists() and not _make_nova_ref(ref):
             return Reply("Chatterbox downloaded, but I couldn't record my "

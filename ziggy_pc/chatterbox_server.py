@@ -19,6 +19,7 @@ import json
 import os
 import sys
 import time
+import traceback
 
 
 # Protocol channel: keep the real stdout for JSON lines only. Torch/HF
@@ -40,7 +41,26 @@ def main() -> int:
     try:
         import torch
         import torchaudio as ta
+        import perth
         from chatterbox.tts_turbo import ChatterboxTurboTTS
+
+        # Perth (Resemble's watermarker) swallows its own ImportError and
+        # sets PerthImplicitWatermarker = None; Turbo then calls that None
+        # in __init__ -> "TypeError: 'NoneType' object is not callable"
+        # (upstream resemble-ai/chatterbox#198). Root cause: perth_net
+        # imports pkg_resources, which setuptools>=81 dropped. The install
+        # pins setuptools<81; check here so any recurrence names itself
+        # instead of surfacing as a bare TypeError.
+        if getattr(perth, "PerthImplicitWatermarker", None) is None:
+            try:
+                import pkg_resources  # noqa: F401
+                why = "perth watermarker import failed for another reason"
+            except Exception as pkg_exc:
+                why = f"pkg_resources missing ({pkg_exc})"
+            raise RuntimeError(
+                "perth watermarker is None: " + why +
+                " — run 'install expressive voice' to repair "
+                "(pins setuptools<81)")
 
         device = "cuda" if torch.cuda.is_available() else "cpu"
         model = ChatterboxTurboTTS.from_pretrained(device=device)
@@ -49,7 +69,11 @@ def main() -> int:
             model.prepare_conditionals(ref)
         emit({"ready": True, "device": device})
     except Exception as exc:  # install/driver problem: app falls back
-        emit({"ready": False, "error": f"{type(exc).__name__}: {exc}"[:500]})
+        traceback.print_exc()  # stderr -> voice_server.log, full trace
+        tail = " | ".join(
+            traceback.format_exc().strip().splitlines()[-3:])
+        emit({"ready": False,
+              "error": f"{type(exc).__name__}: {exc} [{tail}]"[:900]})
         return 1
 
     for line in sys.stdin:
@@ -79,6 +103,7 @@ def main() -> int:
                     torch.cuda.empty_cache()
             except Exception:
                 pass
+            traceback.print_exc()
             emit({"ok": False,
                   "error": f"{type(exc).__name__}: {exc}"[:500]})
     return 0

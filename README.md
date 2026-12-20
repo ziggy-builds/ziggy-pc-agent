@@ -141,3 +141,16 @@ timeouts with one fresh-process retry, engine stderr is logged to
 `voice_server.log`, and `voice status` shows the last error + log tail
 in plain words. Re-running "install expressive voice" also repairs a
 half-finished install.
+
+### v4.9.2: perth watermarker TypeError fix
+
+"Chatterbox installed but didn't load: TypeError: 'NoneType' object is
+not callable" is a known upstream bug (resemble-ai/chatterbox#198):
+Perth, Resemble's watermarker, swallows its own ImportError and sets
+`PerthImplicitWatermarker = None`, and Turbo then calls that None. The
+hidden import failure is `pkg_resources`, which setuptools≥81 dropped.
+The install now pins `setuptools<81` in the voice venv, the repair
+probe checks the watermarker itself (imports alone pass while broken),
+the server names perth/pkg_resources if it ever recurs, and full
+tracebacks land in `voice_server.log` / `voice status`. Say "install
+expressive voice" again to repair an existing install.

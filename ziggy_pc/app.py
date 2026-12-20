@@ -96,6 +96,10 @@ def _plain_voice_error(raw: str) -> str:
     if any(w in low for w in ("connection", "timed out", "timeout",
                               "name resolution", "ssl", "http")):
         return f"the model download hit a network problem [{raw[:160]}]"
+    if "perth" in low or "pkg_resources" in low:
+        return ("the watermarker piece failed to load (pkg_resources/"
+                "setuptools) — say 'install expressive voice' to repair "
+                f"[{raw[:200]}]")
     if "no module" in low or "modulenotfound" in low:
         return f"a piece of the install is missing [{raw[:160]}]"
     return raw[:300] or "no response from the voice engine"

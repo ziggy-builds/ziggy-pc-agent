@@ -349,6 +349,8 @@ class ChatterboxLoadTests(unittest.TestCase):
         (root / "torchaudio.py").write_text(
             "def save(path, wav, sr):\n"
             "    open(path, 'wb').write(b'x' * 2000)\n")
+        (root / "perth.py").write_text(
+            "class PerthImplicitWatermarker:\n    pass\n")
         (root / "chatterbox" / "__init__.py").write_text("")
         (root / "chatterbox" / "tts_turbo.py").write_text(
             "class ChatterboxTurboTTS:\n"
@@ -386,3 +388,49 @@ class ChatterboxLoadTests(unittest.TestCase):
         finally:
             if proc.poll() is None:
                 proc.kill()
+
+    def test_server_perth_none_names_itself(self):
+        # Upstream bug (chatterbox#198): perth swallows its ImportError
+        # (pkg_resources dropped by setuptools>=81) and sets
+        # PerthImplicitWatermarker=None; Turbo then calls None ->
+        # "TypeError: 'NoneType' object is not callable". The server must
+        # name perth/pkg_resources + the repair, with traceback on stderr.
+        import json as _json
+        import subprocess as _sp
+        root = Path(tempfile.mkdtemp(prefix="cb_perth_"))
+        (root / "chatterbox").mkdir()
+        (root / "torch.py").write_text(
+            "class _C:\n"
+            "    @staticmethod\n"
+            "    def is_available(): return False\n"
+            "cuda = _C()\n")
+        (root / "torchaudio.py").write_text("def save(*a): pass\n")
+        (root / "perth.py").write_text("PerthImplicitWatermarker = None\n")
+        (root / "chatterbox" / "__init__.py").write_text("")
+        (root / "chatterbox" / "tts_turbo.py").write_text(
+            "class ChatterboxTurboTTS:\n"
+            "    @classmethod\n"
+            "    def from_pretrained(cls, device=None):\n"
+            "        raise AssertionError('must not reach model load')\n")
+        server = (Path(__file__).resolve().parent.parent
+                  / "ziggy_pc" / "chatterbox_server.py")
+        env = dict(os.environ, PYTHONPATH=str(root))
+        proc = _sp.Popen([sys.executable, "-u", str(server), ""],
+                         stdin=_sp.PIPE, stdout=_sp.PIPE,
+                         stderr=_sp.PIPE, text=True, env=env)
+        try:
+            out, err = proc.communicate(input='{"quit": true}\n',
+                                        timeout=30)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+        ready = _json.loads(out.strip().splitlines()[0])
+        self.assertFalse(ready["ready"])
+        self.assertIn("perth watermarker is None", ready["error"])
+        self.assertIn("install expressive voice", ready["error"])
+        self.assertNotIn("NoneType", ready["error"].split("[")[0])
+        self.assertIn("Traceback", err)
+        from ziggy_pc.app import _plain_voice_error
+        plain = _plain_voice_error(ready["error"])
+        self.assertIn("watermarker", plain)
+        self.assertIn("install expressive voice", plain)
