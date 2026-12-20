@@ -460,7 +460,8 @@ class ZiggyWindow:
         state = self.mood if now < self.mood_until else "idle"
         if state == "idle" and int(now * 2) % 9 == 0:
             state = "blink"
-        if self.cfg.get("skin") == "nova" and state in self.anim:
+        if self.cfg.get("skin") == "nova" and self.cfg.get("anim3d") \
+                and state in self.anim:
             frames = self.anim[state]
             img = frames[int(now * 10) % len(frames)]
             self.canvas.itemconfigure(self.sprite, image=img)
