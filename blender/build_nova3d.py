@@ -88,6 +88,7 @@ bpy.ops.object.mode_set(mode='OBJECT')
 # ---------------------------------------------------------------- materials
 def mat(name, color, rough=0.6, metallic=0.0, sss=0.0):
     m = bpy.data.materials.new(name)
+    m.use_fake_user = True
     m.use_nodes = True
     bsdf = m.node_tree.nodes["Principled BSDF"]
     bsdf.inputs["Base Color"].default_value = (*color, 1)
@@ -182,14 +183,7 @@ ev = h.evaluated_get(deps)
 posed = [ev.matrix_world @ v.co for v in ev.data.vertices]
 for poly in h.data.polygons:
     c = sum((posed[i] for i in poly.vertices), Vector()) / len(poly.vertices)
-    name = "NovaSkin"
-    if c.z < 0.09:
-        name = "NovaShoes"
-    elif c.z < 0.93 and abs(c.x) < 0.24:
-        name = "NovaJeans"
-    elif 0.92 < c.z < 1.405 and (abs(c.x) < 0.235 or
-                                 (c.z > 1.26 and abs(c.x) < 0.34)):
-        name = "NovaTee"
+    name = "NovaSkin"  # real clothes assets cover the body
     pass  # lips: natural shading (painted patch read as a wound)
     poly.material_index = IDX[name]
 for mod in h.modifiers:  # helper geometry back under the mask
@@ -223,125 +217,21 @@ for side, gname in (("L", "helper-l-eye"), ("R", "helper-r-eye")):
     add_sphere(f"Eye{side}", (c.x, c.y - 0.002, c.z),
                (0.0135, 0.0135, 0.0135), WHITE)
 
-# ---------------------------------------------------------------- hair
-# scalp as ellipsoid over the skull (helper-hair is a long volume,
-# not a scalp, so sample mathematically)
-scalp = []
-C = Vector((0, -0.045, 1.562))
-R = Vector((0.089, 0.099, 0.106))
-while len(scalp) < 1100:
-    d = Vector((random.gauss(0, 1), random.gauss(0, 1),
-                random.gauss(0, 1)))
-    if d.length < 0.01:
-        continue
-    d.normalize()
-    if d.z < -0.15:
-        continue
-    if d.y < -0.30:  # face opening: no front strands
-        continue
-    scalp.append(C + Vector((d.x * R.x, d.y * R.y, d.z * R.z)))
-strands = {"NovaHair": [], "NovaStreak": []}
-for p in scalp:
-    p = Vector(p) + Vector((random.uniform(-0.004, 0.004),
-                            random.uniform(-0.004, 0.004),
-                            random.uniform(-0.003, 0.003)))
-    length = random.uniform(0.52, 0.72)
-    phase = random.uniform(0, 6.28)
-    # drape: horizontal position moves out to the hair silhouette,
-    # front strands sweep back off the face, z drops slowly at first
-    side = 1 if p.x >= 0 else -1
-    tx = side * max(abs(p.x) + 0.02, random.uniform(0.095, 0.125))
-    ty = max(p.y, -0.015) if p.y < 0 else p.y + 0.02
-    pts = []
-    for i in range(8):
-        t = i / 7
-        ease = t * t * (3 - 2 * t)
-        wave = math.sin(phase + t * 9.0) * 0.017 * t
-        q = Vector((p.x + (tx - p.x) * ease + wave,
-                    p.y + (ty - p.y) * ease + wave * 0.4,
-                    p.z - length * (t ** 1.35)))
-        if q.z > 1.46:  # stay outside the skull ellipsoid
-            f = math.sqrt(max(0.0, 1 - ((q.z - 1.562) / 0.108) ** 2))
-            rx, ry = 0.095 * f, 0.104 * f
-            rel = Vector((q.x, q.y + 0.045, 0))
-            e = (rel.x / rx) ** 2 + (rel.y / ry) ** 2 if rx > 0.01 else 9
-            if e < 1.06:
-                k = math.sqrt(1.06 / max(e, 0.001))
-                q.x, q.y = rel.x * k, rel.y * k - 0.045
-        pts.append(q)
-    key = "NovaStreak" if 0.035 < p.x < 0.078 and p.y < -0.06 \
-        else "NovaHair"
-    strands[key].append(pts)
-
-for name, material in (("NovaHair", HAIR), ("NovaStreak", PURPLE)):
-    cu = bpy.data.curves.new(name, 'CURVE')
-    cu.dimensions = '3D'
-    cu.bevel_depth = 0.00145
-    cu.bevel_resolution = 2
-    for pts in strands[name]:
-        sp = cu.splines.new('POLY')
-        sp.points.add(len(pts) - 1)
-        for i, q in enumerate(pts):
-            sp.points[i].co = (*q, 1)
-    o = bpy.data.objects.new(name, cu)
-    bpy.context.collection.objects.link(o)
-    cu.materials.append(material)
-    print(name, "strands", len(strands[name]))
-
-# scalp cap so no skin shows through hair
-
-
-# hair shell (wig volume): ellipsoid, face cut out, wavy hem,
-# purple streak section, procedural strand stripes
-bpy.ops.mesh.primitive_uv_sphere_add(location=(0, -0.045, 1.515),
-                                     segments=48, ring_count=32)
-shell = bpy.context.active_object
-shell.name = "NovaHairShell"
-shell.scale = (0.118, 0.136, 0.215)
-bpy.ops.object.transform_apply(scale=True)
-bpy.ops.object.shade_smooth()
-shell.data.materials.append(HAIR)
-shell.data.materials.append(PURPLE)
-import bmesh as _bm2
-bpy.context.view_layer.objects.active = shell
-bpy.ops.object.mode_set(mode='EDIT')
-bm = _bm2.from_edit_mesh(shell.data)
-for v in bm.verts:
-    w = shell.matrix_world @ v.co
-    ang = math.atan2(w.y + 0.028, w.x)
-    if w.z < 1.62:  # wave the silhouette, stronger toward the hem
-        d = math.sin(ang * 9 + w.z * 9) * 0.006 * max(0.0, 1.62 - w.z) * 2.2
-        r = math.hypot(w.x, w.y + 0.045) or 1
-        v.co.x += w.x / r * d
-        v.co.y += (w.y + 0.045) / r * d
-    hem = 1.20 + 0.05 * math.sin(ang * 7 + 1.3)
-    face_cut = w.y < -0.100 and w.z < 1.590 and abs(w.x) < 0.070
-    v.select = face_cut or w.z < hem
-_bm2.update_edit_mesh(shell.data)
-bpy.ops.mesh.delete(type='VERT')
-bpy.ops.object.mode_set(mode='OBJECT')
-for poly in shell.data.polygons:
-    c = shell.matrix_world @ poly.center
-    if 0.045 < c.x < 0.086 and c.y < -0.050:
-        poly.material_index = 1
-sol = shell.modifiers.new("sol", 'SOLIDIFY')
-sol.thickness = 0.004
-# strand stripes on hair materials
-for hm in (HAIR, PURPLE):
-    nt = hm.node_tree
-    bsdf = nt.nodes["Principled BSDF"]
-    wave = nt.nodes.new("ShaderNodeTexWave")
-    wave.wave_type = 'BANDS'
-    wave.bands_direction = 'Z'
-    wave.inputs["Scale"].default_value = 55
-    wave.inputs["Distortion"].default_value = 6
-    wave.inputs["Detail"].default_value = 3
-    bump = nt.nodes.new("ShaderNodeBump")
-    bump.inputs["Strength"].default_value = 0.7
-    bump.inputs["Distance"].default_value = 0.002
-    nt.links.new(wave.outputs["Color"], bump.inputs["Height"])
-    nt.links.new(bump.outputs["Normal"], bsdf.inputs["Normal"])
-    bsdf.inputs["Sheen Weight"].default_value = 0.0
+# ---------------------------------------------------------------- hair + clothes
+# Real CC0 MakeHuman assets (hair01 + system packs, makehumancommunity.org)
+_ASSETS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..",
+                       "tools-src", "assetpacks")
+for _rel, _type in (("hair/long01/long01.mhclo", "Hair"),
+                    ("clothes/female_casualsuit01/female_casualsuit01.mhclo",
+                     "Clothes"),
+                    ("clothes/shoes01/shoes01.mhclo", "Clothes")):
+    _path = os.path.join(_ASSETS, _rel)
+    if os.path.exists(_path):
+        HumanService.add_mhclo_asset(_path, h, asset_type=_type,
+                                     material_type="GAMEENGINE")
+        print("ASSET", _rel, flush=True)
+    else:
+        print("MISSING ASSET", _path, flush=True)
 
 # ---------------------------------------------------------------- jewelry
 # nose ring (her left nostril)
