@@ -162,3 +162,23 @@ class V3Tests(unittest.TestCase):
                                        "moondream")
         self.assertEqual(payload["model"], "moondream")
         self.assertTrue(payload["messages"][0]["images"][0])
+
+
+class V4Tests(unittest.TestCase):
+    def setUp(self):
+        self.brain = Brain(Memory(Path(os.environ["ZIGGY_PC_HOME"]) / "m4.json"))
+
+    def test_github_tools(self):
+        r = self.brain.handle("github tools")
+        self.assertIn("blender-mcp", r.text)
+        self.assertIn("piper", r.text)
+        r = self.brain.handle("install tool piper")
+        self.assertEqual(r.action["kind"], "tool_install")
+        self.assertTrue(r.confirm)
+        r = self.brain.handle("install tool nope")
+        self.assertIsNone(r.action)
+
+    def test_nova_persona(self):
+        from ziggy_pc.agent import PERSONAS
+        self.assertIn("Nova", PERSONAS["nova"])
+        self.assertIn("AI-generated", PERSONAS["nova"])

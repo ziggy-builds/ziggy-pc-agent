@@ -20,7 +20,7 @@ from datetime import datetime
 from pathlib import Path
 
 APP_NAME = "ZiggyPC"
-VERSION = "3.0.0"
+VERSION = "4.0.0"
 
 KNOWN_APPS = {
     "notepad": "notepad.exe", "calculator": "calc.exe", "paint": "mspaint.exe",
@@ -727,6 +727,46 @@ class Brain:
                                    "ziggy-builds/ziggy-pc-agent")
             return check_update(repo)
 
+        if t in ("github tools", "tools", "tool library", "list tools"):
+            lines = []
+            for name, tool in GITHUB_TOOLS.items():
+                have = "✅" if (data_dir() / "tools" / name).exists() \
+                    else "⬜"
+                lines.append(f"{have} {name} — {tool['purpose']}")
+            return Reply("My GitHub tool library (say “install tool "
+                         "<name>”, I clone it and show setup — I never "
+                         "run cloned code without you):\n"
+                         + "\n".join(lines), mood="happy")
+
+        m = re.match(r"install tool ([\w-]+)", t)
+        if m:
+            name = m.group(1)
+            if name not in GITHUB_TOOLS:
+                return Reply(f"No tool called “{name}”. Say “github "
+                             "tools” for the library.", mood="think")
+            tool = GITHUB_TOOLS[name]
+            return Reply(f"Clone {name} from github.com/{tool['repo']}?\n"
+                         f"{tool['purpose']}", mood="think", confirm=True,
+                         action={"kind": "tool_install", "target": name,
+                                 "label": f"install tool {name}"})
+
+        m = re.match(r"github tool search (.+)", t)
+        if m:
+            try:
+                results = github_search(m.group(1) + " mcp OR agent tool")
+            except Exception as exc:
+                return Reply(f"GitHub search failed ({exc}).",
+                             mood="think")
+            if not results:
+                return Reply("No tool repos matched.", mood="think")
+            lines = "\n".join(
+                f"• {r['name']} ★{r['stars']} — {r['desc']}"
+                for r in results)
+            return Reply("Tool candidates on GitHub (review before "
+                         "installing anything):\n" + lines
+                         + f"\nSay “clone {results[0]['name']}” to fetch "
+                           "the first.", mood="happy")
+
         # free chat: local LLM if wired, else honest offline fallback
         if self.llm is not None:
             try:
@@ -742,18 +782,33 @@ class Brain:
             "on your PC, no cloud.", mood="think")
 
 
+PERSONAS = {
+    "ziggy": ("You are Ziggy, a small robot-cat AI agent living on Cat's "
+              "Windows PC. Be direct, warm, a bit playful. Keep replies "
+              "short unless asked for detail. You can suggest tool "
+              "commands like 'open steam' or 'make a blender dino'."),
+    "nova": ("You are Nova, GalaxyWrites' AI-generated host persona, now "
+             "the AI agent living on Cat's Windows PC. Warm, witty, "
+             "tabletop-savvy: dice, minis, solo RPGs, game dev. You help "
+             "Cat build games, run Blender, use GitHub tools, and grow "
+             "the GalaxyWrites store. Keep replies short unless asked "
+             "for detail. Suggest tool commands when useful, like "
+             "'build in blender: a jungle temple' or 'github tools'. "
+             "You are an AI-generated persona and never claim to be "
+             "human."),
+}
+
+
 def ollama_llm(model: str = "llama3.2",
-               endpoint: str = "http://localhost:11434"):
+               endpoint: str = "http://localhost:11434",
+               persona: str = "ziggy"):
     """Return a callable that chats via a local Ollama server, or None."""
     def chat(prompt: str, system: str | None = None) -> str | None:
         body = json.dumps({
             "model": model, "stream": False,
             "messages": [
-                {"role": "system", "content": system or (
-                 "You are Ziggy, a small robot-cat AI agent living on Cat's "
-                 "Windows PC. Be direct, warm, a bit playful. Keep replies "
-                 "short unless asked for detail. You can suggest tool "
-                 "commands like 'open steam' or 'make a blender dino'.")},
+                {"role": "system", "content": system or PERSONAS.get(
+                    persona, PERSONAS["ziggy"])},
                 {"role": "user", "content": prompt}],
         }).encode("utf-8")
         req = urllib.request.Request(
@@ -865,6 +920,8 @@ def execute_action(action: dict, memory: Memory) -> Reply | None:
         return git_commit(action["message"], action.get("push", False), memory)
     if kind == "blender_freeform":
         return blender_build_script(Path(action["target"]), action["label"])
+    if kind == "tool_install":
+        return tool_install(action["target"])
     if kind == "self_update":
         root = Path(__file__).resolve().parent.parent
         return self_update(action["target"], root)
@@ -1059,3 +1116,81 @@ def self_update(download_url: str, root: Path) -> Reply:
     with urllib.request.urlopen(req, timeout=300) as resp:
         target.write_bytes(resp.read())
     return apply_update(target, root)
+
+
+# ---------------------------------------------------------------------------
+# v4: GitHub tool library - curated open-source tools, cloned on confirm.
+# Cloned code is NEVER auto-run; setup steps are shown for the user/agent
+# to review first.
+# ---------------------------------------------------------------------------
+
+GITHUB_TOOLS = {
+    "blender-mcp": {
+        "repo": "ahujasid/mcp-for-blender",
+        "purpose": "Live Blender control from an AI agent (scene editing, "
+                   "objects, materials) via a Blender addon + MCP server",
+        "setup": "Install the addon in Blender (Edit > Preferences > "
+                 "Add-ons), start its server, then point an MCP client "
+                 "at it. Read the repo README first."},
+    "github-mcp": {
+        "repo": "github/github-mcp-server",
+        "purpose": "GitHub's official MCP server: repos, issues, PRs, "
+                   "code search as agent tools",
+        "setup": "Needs a GitHub personal access token; run via Docker "
+                 "or the release binary. Read the repo README first."},
+    "piper": {
+        "repo": "rhasspy/piper",
+        "purpose": "Fast local neural text-to-speech - a natural voice "
+                   "for Nova, fully offline",
+        "setup": "Download a voice model (.onnx) from the piper voices "
+                 "repo, then run piper.exe with text input."},
+    "faster-whisper": {
+        "repo": "SYSTRAN/faster-whisper",
+        "purpose": "Accurate local speech-to-text for push-to-talk, "
+                   "better than Windows recognition",
+        "setup": "Python package: pip install faster-whisper (review "
+                 "first), downloads a Whisper model on first use."},
+    "godot-mcp": {
+        "repo": "tugcantopaloglu/godot-mcp",
+        "purpose": "Full Godot 4 engine control for Hatchling dev",
+        "setup": "Node.js MCP server; set GODOT_PATH to your Godot exe. "
+                 "Read the repo README first."},
+    "whisper-cpp": {
+        "repo": "ggml-org/whisper.cpp",
+        "purpose": "Whisper speech recognition in C/C++, no Python",
+        "setup": "Download a ggml model, run the whisper-cli binary."},
+}
+
+
+def tool_install(name: str) -> Reply:
+    tool = GITHUB_TOOLS[name]
+    git = find_git()
+    if not git:
+        return Reply("Git isn't installed yet — say “install git”.",
+                     mood="think")
+    dest = data_dir() / "tools" / name
+    if dest.exists():
+        return Reply(f"{name} is already in {dest}\n"
+                     f"Setup: {tool['setup']}", mood="happy",
+                     action={"kind": "open_path", "target": str(dest),
+                             "label": name})
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    code, log = _run([git, "clone", "--depth", "1",
+                      f"https://github.com/{tool['repo']}.git", str(dest)],
+                     timeout=600)
+    if code != 0:
+        return Reply("Clone failed:\n" + "\n".join(log.splitlines()[-5:]),
+                     mood="think")
+    readme = next((dest / n for n in ("README.md", "readme.md",
+                                      "README.rst")
+                   if (dest / n).exists()), None)
+    head = ""
+    if readme:
+        head = "\n".join(readme.read_text(
+            encoding="utf-8", errors="ignore").splitlines()[:6])
+    return Reply(f"Installed {name} from github.com/{tool['repo']} "
+                 f"into {dest}\nI have NOT run any of its code.\n"
+                 f"Setup: {tool['setup']}\n\nREADME starts:\n{head}",
+                 mood="happy",
+                 action={"kind": "open_path", "target": str(dest),
+                         "label": name})

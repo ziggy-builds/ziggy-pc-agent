@@ -1,4 +1,6 @@
-# Ziggy PC — an AI agent that lives on your PC
+# Nova PC — GalaxyWrites' AI host, living on your PC
+
+Nova (Cat's AI-generated persona) is the default face; the Skin button swaps back to Ziggy the robot cat. Nova is an AI-generated persona.
 
 A small robot-cat agent with a body built in **Blender**, source kept on
 **GitHub**, running entirely on your Windows PC. No cloud, no account,
@@ -95,6 +97,19 @@ Pull the extra local models once (sizes approximate):
    config (`update_repo`), downloads the release zip, backs up the
    current version, installs, asks for a restart. Needs the repo
    published with a release zip attached.
+
+## v4: Nova + GitHub tool library
+
+- **Nova skin** (default): expression portraits generated from Cat's
+  Nova reference (idle/blink/talk/think/happy/sleep), Nova persona
+  prompt, female Windows voice when she speaks. Skin button toggles
+  Nova/Ziggy; choice persists in config.
+- **GitHub tools**: “github tools” lists the curated library
+  (blender-mcp, github-mcp, piper voice, faster-whisper, godot-mcp,
+  whisper-cpp). “install tool piper” clones it into
+  `Documents\ZiggyPC\tools` after confirm and shows setup steps —
+  cloned code is never auto-run. “github tool search <topic>”
+  searches GitHub for more candidates.
 
 ## Roadmap picks
 

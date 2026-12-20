@@ -31,7 +31,7 @@ def load_config() -> dict:
            "vision_model": "moondream", "embed_model": "nomic-embed-text",
            "update_repo": "ziggy-builds/ziggy-pc-agent",
            "ollama_endpoint": "http://localhost:11434",
-           "voice": False, "always_on_top": True}
+           "voice": False, "always_on_top": True, "skin": "nova"}
     path = data_dir() / "config.json"
     try:
         cfg.update(json.loads(path.read_text(encoding="utf-8")))
@@ -46,14 +46,18 @@ def save_config(cfg: dict) -> None:
     path.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
 
 
-def speak(text: str) -> None:
+def speak(text: str, female: bool = False) -> None:
     """Windows built-in voice (SAPI) via PowerShell; silent elsewhere."""
     if sys.platform != "win32":
         return
     clean = text.replace("'", "''")[:400]
+    pick = ("$v = $s.GetInstalledVoices() | Where-Object { "
+            "$_.VoiceInfo.Gender -eq 'Female' } | Select-Object -First 1; "
+            "if ($v) { $s.SelectVoice($v.VoiceInfo.Name) }; "
+            if female else "")
     script = ("Add-Type -AssemblyName System.Speech; "
               "$s=New-Object System.Speech.Synthesis.SpeechSynthesizer; "
-              f"$s.Speak('{clean}')")
+              + pick + f"$s.Speak('{clean}')")
     try:
         subprocess.Popen(["powershell", "-NoProfile", "-Command", script],
                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
@@ -71,18 +75,26 @@ class ZiggyWindow:
         self._previews = []
 
         self.root = tk.Tk()
-        self.root.title("Ziggy PC")
+        self.root.title("Nova PC" if self.cfg.get('skin') == 'nova' else "Ziggy PC")
         self.root.configure(bg=NAVY)
         self.root.geometry("360x560+40+40")
         self.root.minsize(320, 480)
         self.root.attributes("-topmost", bool(self.cfg["always_on_top"]))
 
-        self.images = {}
-        for state in ("idle", "blink", "talk", "think", "happy", "sleep"):
-            path = ASSETS / f"avatar_{state}.png"
-            if path.exists():
-                img = tk.PhotoImage(file=str(path))
-                self.images[state] = img.subsample(3, 3)  # 512 -> ~170px
+        self.skins = {}
+        for skin, prefix in (("ziggy", "avatar"), ("nova", "nova")):
+            frames = {}
+            for state in ("idle", "blink", "talk", "think", "happy",
+                          "sleep"):
+                path = ASSETS / f"{prefix}_{state}.png"
+                if path.exists():
+                    img = tk.PhotoImage(file=str(path))
+                    frames[state] = img.subsample(3, 3)  # 512 -> ~170px
+            if frames:
+                self.skins[skin] = frames
+        if self.cfg.get("skin") not in self.skins:
+            self.cfg["skin"] = "ziggy" if "ziggy" in self.skins else "nova"
+        self.images = self.skins[self.cfg["skin"]]
 
         self.canvas = tk.Canvas(self.root, width=360, height=210, bg=NAVY,
                                 highlightthickness=0)
@@ -115,18 +127,49 @@ class ZiggyWindow:
                           ("👁 Look", self._look),
                           ("Voice", self._toggle_voice),
                           ("Autostart", self._autostart),
+                          ("Skin", self._toggle_skin),
                           ("Brain", self._brain_status),
                           ("Quit", self.root.destroy)):
             tk.Button(bar, text=label, command=fn, bg="#10233f", fg=CREAM,
                       font=("Segoe UI", 9), relief="flat",
                       padx=8, pady=4).pack(side="left", padx=2)
 
-        self._say("Ziggy", "Hey Cat — I live on this PC now. My body was "
-                            "built in Blender, my memory is a file in your "
-                            "Documents, and I work offline. Say “help”.")
+        self._say(self.name,
+                  "Hey Cat — Nova here. GalaxyWrites' AI-generated host, "
+                  "now the agent living on your PC: Blender builds, "
+                  "GitHub tools, local brain, real memory. Say “help” "
+                  "or “github tools”."
+                  if self.name == "Nova" else
+                  "Hey Cat — I live on this PC now. My body was built in "
+                  "Blender, my memory is a file in your Documents, and "
+                  "I work offline. Say “help”.")
         threading.Thread(target=self._wire_llm, daemon=True).start()
         self._animate()
         self.entry.focus_set()
+
+    @property
+    def name(self) -> str:
+        return "Nova" if self.cfg.get("skin") == "nova" else "Ziggy"
+
+    def _toggle_skin(self) -> None:
+        self.cfg["skin"] = "ziggy" if self.cfg.get("skin") == "nova" \
+            else "nova"
+        if self.cfg["skin"] not in self.skins:
+            self.cfg["skin"] = "nova" if "nova" in self.skins else "ziggy"
+        save_config(self.cfg)
+        self.images = self.skins[self.cfg["skin"]]
+        self.root.title(f"{self.name} PC")
+        if getattr(self, "_chat_model", None):
+            self.brain.llm = ollama_llm(
+                self._chat_model, self.cfg["ollama_endpoint"],
+                persona=self.cfg["skin"])
+        self._say(self.name,
+                  "Hey Cat — Nova here, GalaxyWrites' AI-generated host, "
+                  "now living on your PC. Ask me to build, recall, or "
+                  "grab a tool from GitHub."
+                  if self.name == "Nova" else
+                  "Ziggy back on duty. Robot cat, reporting.",
+                  mood="happy")
 
     # -- wiring -------------------------------------------------------------
     def _wire_llm(self) -> None:
@@ -137,8 +180,11 @@ class ZiggyWindow:
         chat_model = choose_model(models, "chat", self.cfg)
         code_model = choose_model(models, "code", self.cfg)
         embed_model = choose_model(models, "embed", self.cfg)
+        self._chat_model, self._code_model = chat_model, code_model
         if chat_model:
-            self.brain.llm = ollama_llm(chat_model, endpoint)
+            self.brain.llm = ollama_llm(chat_model, endpoint,
+                                        persona=self.cfg.get("skin",
+                                                              "ziggy"))
         if code_model:
             self.brain.llm_code = ollama_llm(code_model, endpoint)
         if embed_model and embed_model.split(":")[0] == \
@@ -160,24 +206,24 @@ class ZiggyWindow:
                                   "embed_model")
                                  if self.cfg[k].split(":")[0]
                                  not in [m.split(":")[0] for m in models]))
-        self.root.after(0, lambda: self._say("Ziggy", note, mood="happy"))
+        self.root.after(0, lambda: self._say(self.name, note, mood="happy"))
 
     def _look(self) -> None:
         """Screenshot the primary display, describe it with local vision."""
         if sys.platform != "win32":
-            self._say("Ziggy", "Screen look is Windows-only in v3.",
+            self._say(self.name, "Screen look is Windows-only in v3.",
                       mood="think")
             return
         models = ollama_models(self.cfg["ollama_endpoint"])
         vision = choose_model(models, "vision", self.cfg)
         if not vision or vision.split(":")[0] != \
                 self.cfg["vision_model"].split(":")[0]:
-            self._say("Ziggy",
+            self._say(self.name,
                       "I need a vision model first: run "
                       f"`ollama pull {self.cfg['vision_model']}` "
                       "(~1.7 GB), then tap Look again.", mood="think")
             return
-        self._say("Ziggy", "Looking at your screen… (stays on this PC)",
+        self._say(self.name, "Looking at your screen… (stays on this PC)",
                   mood="think")
         shot_dir = data_dir() / "screenshots"
         shot_dir.mkdir(parents=True, exist_ok=True)
@@ -208,7 +254,7 @@ class ZiggyWindow:
             except Exception as exc:
                 answer = f"Couldn't look: {exc}"
             self.root.after(0, lambda: self._say(
-                "Ziggy", answer, mood="talk", preview=str(shot)))
+                self.name, answer, mood="talk", preview=str(shot)))
 
         threading.Thread(target=work, daemon=True).start()
 
@@ -217,7 +263,7 @@ class ZiggyWindow:
         models = ollama_models(self.cfg["ollama_endpoint"]) if alive else []
         blender = find_blender() or "not installed yet"
         git = find_git() or "not installed yet"
-        self._say("Ziggy",
+        self._say(self.name,
                   f"Offline tools: on. Ollama: "
                   f"{'running, models: ' + (', '.join(models) or 'NONE — run: ollama pull ' + self.cfg['ollama_model']) if alive else 'not running'}. "
                   f"Blender: {blender}. Git: {git}. Voice: "
@@ -227,14 +273,15 @@ class ZiggyWindow:
     def _toggle_voice(self) -> None:
         self.cfg["voice"] = not self.cfg["voice"]
         save_config(self.cfg)
-        self._say("Ziggy", f"Voice {'on' if self.cfg['voice'] else 'off'}.",
+        self._say(self.name, f"Voice {'on' if self.cfg['voice'] else 'off'}.",
                   mood="happy")
         if self.cfg["voice"]:
-            speak("Voice on. I live on your PC now.")
+            speak("Voice on. I live on your PC now.",
+                  female=(self.name == "Nova"))
 
     def _autostart(self) -> None:
         if sys.platform != "win32":
-            self._say("Ziggy", "Autostart is Windows-only in v1.", mood="think")
+            self._say(self.name, "Autostart is Windows-only in v1.", mood="think")
             return
         startup = (Path(os.environ.get("APPDATA", Path.home()))
                    / "Microsoft/Windows/Start Menu/Programs/Startup")
@@ -244,11 +291,11 @@ class ZiggyWindow:
             startup.mkdir(parents=True, exist_ok=True)
             bat.write_text(f'@echo off\r\nstart "" "{sys.executable}" '
                            f'"{launcher}"\r\n', encoding="utf-8")
-            self._say("Ziggy", "Done — I'll wake up when Windows starts. "
+            self._say(self.name, "Done — I'll wake up when Windows starts. "
                                f"(Remove {bat.name} from your Startup folder "
                                "to undo.)", mood="happy")
         except Exception as exc:
-            self._say("Ziggy", f"Autostart failed: {exc}", mood="think")
+            self._say(self.name, f"Autostart failed: {exc}", mood="think")
 
     # -- chat ---------------------------------------------------------------
     def _say(self, who: str, text: str, mood: str = "idle",
@@ -269,15 +316,15 @@ class ZiggyWindow:
         self.bubble.configure(state="disabled")
         self.mood = mood
         self.mood_until = time.time() + 4.0
-        if who == "Ziggy" and self.cfg.get("voice"):
-            speak(text)
+        if who == self.name and self.cfg.get("voice"):
+            speak(text, female=(self.name == "Nova"))
 
     def _listen(self) -> None:
         """Push-to-talk: Windows speech recognition, one utterance."""
         if sys.platform != "win32":
-            self._say("Ziggy", "Mic is Windows-only in v2.", mood="think")
+            self._say(self.name, "Mic is Windows-only in v2.", mood="think")
             return
-        self._say("Ziggy", "Listening… speak now.", mood="think")
+        self._say(self.name, "Listening… speak now.", mood="think")
         script = (
             "Add-Type -AssemblyName System.Speech; "
             "$r = New-Object System.Speech.Recognition.SpeechRecognitionEngine; "
@@ -305,7 +352,7 @@ class ZiggyWindow:
 
     def _heard(self, heard: str) -> None:
         if not heard or heard.startswith("ERR:"):
-            self._say("Ziggy",
+            self._say(self.name,
                       "I didn't catch that. Check Windows Settings > "
                       "Privacy > Microphone is on for desktop apps, "
                       "then tap Mic and speak right away."
@@ -334,7 +381,7 @@ class ZiggyWindow:
         threading.Thread(target=work, daemon=True).start()
 
     def _deliver(self, reply: Reply) -> None:
-        self._say("Ziggy", reply.text, mood=reply.mood,
+        self._say(self.name, reply.text, mood=reply.mood,
                   preview=reply.preview)
         if not reply.action:
             return
@@ -343,9 +390,9 @@ class ZiggyWindow:
         if kind == "timer":
             def fire() -> None:
                 self.root.bell()
-                self._say("Ziggy", f"⏰ {action['text']}", mood="happy")
+                self._say(self.name, f"⏰ {action['text']}", mood="happy")
                 if self.cfg.get("voice"):
-                    speak(action["text"])
+                    speak(action["text"], female=(self.name == "Nova"))
             timer = threading.Timer(
                 action["seconds"],
                 lambda: self.root.after(0, fire))
@@ -361,18 +408,18 @@ class ZiggyWindow:
                 text = self.root.clipboard_get()
             except Exception:
                 text = ""
-            self._say("Ziggy",
+            self._say(self.name,
                       f"Clipboard: {text[:300]}" if text
                       else "Clipboard is empty (or holds a picture).",
                       mood="idle")
             return
         if reply.confirm and not messagebox.askyesno(
                 "Ziggy PC", f"{action['label']} — go?"):
-            self._say("Ziggy", "Okay, staying put.", mood="idle")
+            self._say(self.name, "Okay, staying put.", mood="idle")
             return
         if kind in ("blender_build", "git_clone", "git_commit",
-                    "blender_freeform", "self_update"):
-            self._say("Ziggy", "Working on it…", mood="think")
+                    "blender_freeform", "self_update", "tool_install"):
+            self._say(self.name, "Working on it…", mood="think")
             self.mood, self.mood_until = "think", time.time() + 900
 
             def work() -> None:
@@ -393,7 +440,7 @@ class ZiggyWindow:
                 else:
                     subprocess.Popen(["xdg-open", target])
         except Exception as exc:
-            self._say("Ziggy", f"Couldn't open that: {exc}", mood="think")
+            self._say(self.name, f"Couldn't open that: {exc}", mood="think")
 
     # -- animation / dragging ------------------------------------------------
     def _animate(self) -> None:
