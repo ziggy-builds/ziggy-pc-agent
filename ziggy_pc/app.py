@@ -619,7 +619,21 @@ class ZiggyWindow:
             return
         target = action["target"]
         try:
-            if kind == "open_url":
+            if kind == "open_chrome":
+                chrome = None
+                for cand in (
+                        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+                        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+                        str(Path.home() / "AppData/Local/Google/Chrome"
+                            "/Application/chrome.exe")):
+                    if Path(cand).exists():
+                        chrome = cand
+                        break
+                if chrome:
+                    subprocess.Popen([chrome, target])
+                else:
+                    webbrowser.open(target)
+            elif kind == "open_url":
                 webbrowser.open(target)
             elif kind in ("open_path", "open_app"):
                 if sys.platform == "win32":

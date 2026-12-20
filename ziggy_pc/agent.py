@@ -25,7 +25,7 @@ except ImportError:  # direct script use
     from mind import Mind, facet_for
 
 APP_NAME = "ZiggyPC"
-VERSION = "4.6.2"
+VERSION = "4.7.0"
 
 KNOWN_APPS = {
     "notepad": "notepad.exe", "calculator": "calc.exe", "paint": "mspaint.exe",
@@ -524,6 +524,42 @@ class Brain:
                          mood="idle",
                          action={"kind": "open_url", "target": url,
                                  "label": label}, confirm=True)
+
+        # Chrome: "show me X" / "open chrome and search X"
+        import urllib.parse as _up
+        m = re.match(r"(?:show me|open chrome and (?:search|show)|"
+                     r"chrome search) (.+)", t)
+        if m and "nova 3d" not in t:
+            q = m.group(1).strip()
+            q = re.sub(r"^(?:for |the )", "", q)
+            if re.match(r"(pictures?|images?|photos?) (?:of )?", q):
+                q2 = re.sub(r"^(pictures?|images?|photos?) (?:of )?", "", q)
+                url = ("https://www.google.com/search?tbm=isch&q="
+                       + _up.quote_plus(q2))
+                what = f"pictures of {q2}"
+            elif re.match(r"(a )?(video|videos) (?:of |about )?", q):
+                q2 = re.sub(r"^(a )?(videos?) (?:of |about )?", "", q)
+                url = ("https://www.youtube.com/results?search_query="
+                       + _up.quote_plus(q2))
+                what = f"videos of {q2}"
+            elif "." in q and " " not in q:
+                url = q if q.startswith("http") else "https://" + q
+                what = q
+            else:
+                url = ("https://www.google.com/search?q="
+                       + _up.quote_plus(q))
+                what = q
+            return Reply(f"On it — opening Chrome with {what}.",
+                         mood="happy",
+                         action={"kind": "open_chrome", "target": url,
+                                 "label": what})
+        m = re.match(r"open ([\w-]+\.(?:com|org|net|io|gg|ai|tv))$", t)
+        if m:
+            return Reply(f"Opening {m.group(1)} in Chrome…",
+                         mood="happy",
+                         action={"kind": "open_chrome",
+                                 "target": "https://" + m.group(1),
+                                 "label": m.group(1)})
 
         m = re.match(r"open (?:the )?(.+)", t)
         if m:
