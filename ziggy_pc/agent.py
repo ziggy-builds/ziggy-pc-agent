@@ -25,7 +25,7 @@ except ImportError:  # direct script use
     from mind import Mind, facet_for
 
 APP_NAME = "ZiggyPC"
-VERSION = "4.7.1"
+VERSION = "4.7.2"
 
 KNOWN_APPS = {
     "notepad": "notepad.exe", "calculator": "calc.exe", "paint": "mspaint.exe",
@@ -727,6 +727,10 @@ class Brain:
                              "ollama pull qwen2.5-coder", mood="think")
             code = extract_code_block(generated)
             problems = validate_blender_script(code)
+            try:
+                compile(code, "<blender>", "exec")
+            except SyntaxError as exc:
+                problems.append(f"syntax error line {exc.lineno}")
             if problems:
                 return Reply("I rejected the generated script "
                              f"({'; '.join(problems)}). Ask again and "
@@ -959,6 +963,14 @@ class Brain:
                 "per message. Right now I feel "
                 f"{self.mind.mood_label()}.", mood="happy")
 
+        if t.startswith(("fix it", "try again", "fix that",
+                         "it failed", "blender quit")):
+            for msg in reversed(self.history):
+                if msg["role"] == "user" and re.search(
+                        r"\b(build|make|create|sculpt|bust)\b",
+                        msg["content"].lower()):
+                    return self.handle(
+                        "build in blender: " + msg["content"])
         if t in ("start", "go", "do it", "start working", "begin",
                  "yes start", "just do it") or \
                 t.startswith("start working"):
@@ -1042,7 +1054,7 @@ PERSONAS = {
 
 def ollama_llm(model: str = "llama3.2",
                endpoint: str = "http://localhost:11434",
-               persona: str = "ziggy"):
+               persona: str = "ziggy", num_predict: int = 240):
     """Return a callable that chats via a local Ollama server, or None."""
     def chat(prompt: str, system: str | None = None,
              history: list | None = None) -> str | None:
@@ -1053,7 +1065,8 @@ def ollama_llm(model: str = "llama3.2",
         messages.append({"role": "user", "content": prompt})
         body = json.dumps({
             "model": model, "stream": False, "think": False,
-            "options": {"temperature": 0.7, "num_predict": 240},
+            "options": {"temperature": 0.7,
+                        "num_predict": num_predict},
             "messages": messages,
         }).encode("utf-8")
         req = urllib.request.Request(
@@ -1218,7 +1231,12 @@ def validate_blender_script(code: str) -> list[str]:
 
 def extract_code_block(text: str) -> str:
     match = re.search(r"```(?:python)?\s*(.*?)```", text, re.S)
-    return (match.group(1) if match else text).strip()
+    if match:
+        return match.group(1).strip()
+    # unclosed fence (truncated generation): strip the opening fence
+    text = re.sub(r"^\s*```(?:python)?\s*", "", text)
+    text = text.replace("```", "")
+    return text.strip()
 
 
 BLENDER_CODE_SYSTEM = (

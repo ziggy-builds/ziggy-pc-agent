@@ -320,7 +320,8 @@ class ZiggyWindow:
                                         persona="ziggy" if self.cfg.get("skin") == "ziggy"
                                         else "nova")
         if code_model:
-            self.brain.llm_code = ollama_llm(code_model, endpoint)
+            self.brain.llm_code = ollama_llm(code_model, endpoint,
+                                             num_predict=1500)
         if embed_model and embed_model.split(":")[0] == \
                 self.cfg["embed_model"].split(":")[0]:
             self.brain.embedder = lambda text: ollama_embed(
