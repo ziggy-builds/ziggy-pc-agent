@@ -245,7 +245,7 @@ for p in scalp:
     p = Vector(p) + Vector((random.uniform(-0.004, 0.004),
                             random.uniform(-0.004, 0.004),
                             random.uniform(-0.003, 0.003)))
-    length = random.uniform(0.42, 0.62)
+    length = random.uniform(0.52, 0.72)
     phase = random.uniform(0, 6.28)
     # drape: horizontal position moves out to the hair silhouette,
     # front strands sweep back off the face, z drops slowly at first
@@ -256,7 +256,7 @@ for p in scalp:
     for i in range(8):
         t = i / 7
         ease = t * t * (3 - 2 * t)
-        wave = math.sin(phase + t * 9.0) * 0.009 * t
+        wave = math.sin(phase + t * 9.0) * 0.017 * t
         q = Vector((p.x + (tx - p.x) * ease + wave,
                     p.y + (ty - p.y) * ease + wave * 0.4,
                     p.z - length * (t ** 1.35)))
@@ -293,11 +293,11 @@ for name, material in (("NovaHair", HAIR), ("NovaStreak", PURPLE)):
 
 # hair shell (wig volume): ellipsoid, face cut out, wavy hem,
 # purple streak section, procedural strand stripes
-bpy.ops.mesh.primitive_uv_sphere_add(location=(0, -0.045, 1.525),
+bpy.ops.mesh.primitive_uv_sphere_add(location=(0, -0.045, 1.515),
                                      segments=48, ring_count=32)
 shell = bpy.context.active_object
 shell.name = "NovaHairShell"
-shell.scale = (0.115, 0.133, 0.191)
+shell.scale = (0.118, 0.136, 0.215)
 bpy.ops.object.transform_apply(scale=True)
 bpy.ops.object.shade_smooth()
 shell.data.materials.append(HAIR)
@@ -309,7 +309,12 @@ bm = _bm2.from_edit_mesh(shell.data)
 for v in bm.verts:
     w = shell.matrix_world @ v.co
     ang = math.atan2(w.y + 0.028, w.x)
-    hem = 1.315 + 0.035 * math.sin(ang * 7 + 1.3)
+    if w.z < 1.62:  # wave the silhouette, stronger toward the hem
+        d = math.sin(ang * 9 + w.z * 9) * 0.006 * max(0.0, 1.62 - w.z) * 2.2
+        r = math.hypot(w.x, w.y + 0.045) or 1
+        v.co.x += w.x / r * d
+        v.co.y += (w.y + 0.045) / r * d
+    hem = 1.20 + 0.05 * math.sin(ang * 7 + 1.3)
     face_cut = w.y < -0.100 and w.z < 1.590 and abs(w.x) < 0.070
     v.select = face_cut or w.z < hem
 _bm2.update_edit_mesh(shell.data)
@@ -328,11 +333,11 @@ for hm in (HAIR, PURPLE):
     wave = nt.nodes.new("ShaderNodeTexWave")
     wave.wave_type = 'BANDS'
     wave.bands_direction = 'Z'
-    wave.inputs["Scale"].default_value = 90
+    wave.inputs["Scale"].default_value = 55
     wave.inputs["Distortion"].default_value = 6
     wave.inputs["Detail"].default_value = 3
     bump = nt.nodes.new("ShaderNodeBump")
-    bump.inputs["Strength"].default_value = 0.35
+    bump.inputs["Strength"].default_value = 0.7
     bump.inputs["Distance"].default_value = 0.002
     nt.links.new(wave.outputs["Color"], bump.inputs["Height"])
     nt.links.new(bump.outputs["Normal"], bsdf.inputs["Normal"])
