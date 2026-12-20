@@ -95,14 +95,17 @@ class ZiggyWindow:
         if self.cfg.get("skin") not in self.skins:
             self.cfg["skin"] = "ziggy" if "ziggy" in self.skins else "nova"
         self.images = self.skins[self.cfg["skin"]]
-        if not (ASSETS / "anim").exists() and (ASSETS / "anim.zip").exists():
-            import zipfile
-            with zipfile.ZipFile(ASSETS / "anim.zip") as zf:
-                zf.extractall(ASSETS)
+        import zipfile
+        for pack in ("anim", "anim2d"):
+            if not (ASSETS / pack).exists() and \
+                    (ASSETS / f"{pack}.zip").exists():
+                with zipfile.ZipFile(ASSETS / f"{pack}.zip") as zf:
+                    zf.extractall(ASSETS)
         self.anim = {}
+        pack = "anim" if self.cfg.get("anim3d") else "anim2d"
         for state in ("idle", "talk"):
             frames = [tk.PhotoImage(file=str(f)).subsample(2, 2)
-                      for f in sorted((ASSETS / "anim").glob(
+                      for f in sorted((ASSETS / pack).glob(
                           f"{state}_*.png"))]
             if frames:
                 self.anim[state] = frames
@@ -460,8 +463,7 @@ class ZiggyWindow:
         state = self.mood if now < self.mood_until else "idle"
         if state == "idle" and int(now * 2) % 9 == 0:
             state = "blink"
-        if self.cfg.get("skin") == "nova" and self.cfg.get("anim3d") \
-                and state in self.anim:
+        if self.cfg.get("skin") == "nova" and state in self.anim:
             frames = self.anim[state]
             img = frames[int(now * 10) % len(frames)]
             self.canvas.itemconfigure(self.sprite, image=img)
