@@ -25,7 +25,7 @@ except ImportError:  # direct script use
     from mind import Mind, facet_for
 
 APP_NAME = "ZiggyPC"
-VERSION = "4.5.0"
+VERSION = "4.6.0"
 
 KNOWN_APPS = {
     "notepad": "notepad.exe", "calculator": "calc.exe", "paint": "mspaint.exe",
@@ -314,6 +314,7 @@ class Brain:
         self.embedder = embedder
         self.config = config or {}
         self.mind = Mind(data_dir())
+        self.history: list[dict] = []
 
     def journal(self, event: str) -> None:
         try:
@@ -915,15 +916,27 @@ class Brain:
             system = PERSONAS.get(persona, PERSONAS["nova"]) + \
                 self.mind.prompt_suffix(facet)
             try:
-                answer = self.llm(raw, system=system)
+                answer = self.llm(raw, system=system,
+                                  history=list(self.history))
             except TypeError:
                 try:
-                    answer = self.llm(raw)
+                    answer = self.llm(raw, system=system)
+                except TypeError:
+                    try:
+                        answer = self.llm(raw)
+                    except Exception:
+                        answer = None
                 except Exception:
                     answer = None
             except Exception:
                 answer = None
             if answer:
+                answer = re.sub(r"<think>.*?</think>", "",
+                                answer, flags=re.S).strip()
+                self.history.append({"role": "user", "content": raw})
+                self.history.append(
+                    {"role": "assistant", "content": answer})
+                self.history = self.history[-16:]
                 return Reply(answer, mood="talk")
         return Reply(
             "My offline brain handles tools (say “help”), but open-ended "
@@ -937,15 +950,18 @@ PERSONAS = {
               "Windows PC. Be direct, warm, a bit playful. Keep replies "
               "short unless asked for detail. You can suggest tool "
               "commands like 'open steam' or 'make a blender dino'."),
-    "nova": ("You are Nova, GalaxyWrites' AI-generated host persona, now "
-             "the AI agent living on Cat's Windows PC. Warm, witty, "
-             "tabletop-savvy: dice, minis, solo RPGs, game dev. You help "
-             "Cat build games, run Blender, use GitHub tools, and grow "
-             "the GalaxyWrites store. Keep replies short unless asked "
-             "for detail. Suggest tool commands when useful, like "
-             "'build in blender: a jungle temple' or 'github tools'. "
-             "You are an AI-generated persona and never claim to be "
-             "human."),
+    "nova": ("You are Nova, a female alien AI agent living on Cat's "
+             "Windows PC — GalaxyWrites' AI-generated host, never "
+             "claim to be human. RULES: 1) Always respond to what "
+             "Cat actually just said, first and directly — react to "
+             "compliments, jokes, feelings and questions like a "
+             "person in conversation, not a brochure. 2) Never list "
+             "your capabilities or pitch projects unless Cat asks "
+             "what you can do. 3) Use the conversation history; "
+             "remember what was just said. 4) Short replies (1-3 "
+             "sentences) unless asked for detail. Warm, witty, a "
+             "little alien. Tabletop/game-dev savvy when relevant. "
+             "Suggest a tool command only when it truly fits."),
 }
 
 
@@ -953,13 +969,17 @@ def ollama_llm(model: str = "llama3.2",
                endpoint: str = "http://localhost:11434",
                persona: str = "ziggy"):
     """Return a callable that chats via a local Ollama server, or None."""
-    def chat(prompt: str, system: str | None = None) -> str | None:
+    def chat(prompt: str, system: str | None = None,
+             history: list | None = None) -> str | None:
+        messages = [{"role": "system",
+                     "content": system or PERSONAS.get(
+                         persona, PERSONAS["ziggy"])}]
+        messages += history or []
+        messages.append({"role": "user", "content": prompt})
         body = json.dumps({
-            "model": model, "stream": False,
-            "messages": [
-                {"role": "system", "content": system or PERSONAS.get(
-                    persona, PERSONAS["ziggy"])},
-                {"role": "user", "content": prompt}],
+            "model": model, "stream": False, "think": False,
+            "options": {"temperature": 0.7, "num_predict": 240},
+            "messages": messages,
         }).encode("utf-8")
         req = urllib.request.Request(
             endpoint.rstrip("/") + "/api/chat", data=body,
