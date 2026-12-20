@@ -1631,13 +1631,13 @@ def hunyuan_rebuild() -> Reply:
                             "https://github.com/comfyanonymous/"
                             "ComfyUI.git", str(comfy)], check=True,
                            capture_output=True, text=True, timeout=900)
-        marker = root / ".deps_done"
+        marker = root / ".deps_done_v2"
         if not marker.exists():
             subprocess.run(
                 [str(uv), "pip", "install", "--python", str(venv_py),
-                 "torch", "torchvision",
+                 "--upgrade", "torch", "torchvision",
                  "--index-url",
-                 "https://download.pytorch.org/whl/cu124"],
+                 "https://download.pytorch.org/whl/cu128"],
                 check=True, capture_output=True, text=True, timeout=3600)
             subprocess.run(
                 [str(uv), "pip", "install", "--python", str(venv_py),
