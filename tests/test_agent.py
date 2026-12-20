@@ -127,11 +127,11 @@ class V3Tests(unittest.TestCase):
 
     def test_routing_and_recall(self):
         from ziggy_pc.agent import choose_model
-        models = ["llama3.2:latest", "qwen2.5-coder:7b", "moondream:latest"]
+        models = ["llama3.2:latest", "qwen2.5-coder:7b", "qwen3-vl:4b-instruct"]
         self.assertEqual(choose_model(models, "code", {}),
                          "qwen2.5-coder:7b")
         self.assertEqual(choose_model(models, "vision", {}),
-                         "moondream:latest")
+                         "qwen3-vl:4b-instruct")
         self.brain.embedder = lambda t: [1.0, 0.0] if "raptor" in t \
             else [0.0, 1.0]
         self.brain.handle("remember that the raptor pounce is 5 seconds")
