@@ -25,7 +25,7 @@ except ImportError:  # direct script use
     from mind import Mind, facet_for
 
 APP_NAME = "ZiggyPC"
-VERSION = "4.4.1"
+VERSION = "4.5.0"
 
 KNOWN_APPS = {
     "notepad": "notepad.exe", "calculator": "calc.exe", "paint": "mspaint.exe",
@@ -876,7 +876,7 @@ class Brain:
                                  "label": "Qwen brain upgrade"})
         if t in ("install voice", "get a voice", "voice install",
                  "new voice", "piper voice", "give yourself a voice"):
-            return Reply("Download my Piper neural voice (Amy, ~85 MB "
+            return Reply("Download my Kokoro neural voice (af_nova, ~350 MB "
                          "total: engine + voice model) and switch to it? "
                          "Runs fully on your PC, no cloud.",
                          mood="happy", confirm=True,
@@ -1834,7 +1834,49 @@ def piper_paths() -> tuple[Path, Path]:
     return root / "piper" / "piper.exe", root / f"{PIPER_VOICE}.onnx"
 
 
+def kokoro_paths() -> tuple[Path, Path, Path]:
+    root = data_dir() / "tools" / "kokoro"
+    return (root / "venv" / "Scripts" / "python.exe",
+            root / "kokoro-v1.0.onnx", root / "voices-v1.0.bin")
+
+
 def install_voice() -> Reply:
+    """Kokoro-82M af_nova — natural female voice, fully local."""
+    py, model, voices = kokoro_paths()
+    root = model.parent
+    root.mkdir(parents=True, exist_ok=True)
+    try:
+        if not py.exists():
+            uv = data_dir() / "tools" / "hunyuan" / "uv.exe"
+            if not uv.exists():
+                zip_path = root / "uv.zip"
+                urllib.request.urlretrieve(
+                    "https://github.com/astral-sh/uv/releases/latest/"
+                    "download/uv-x86_64-pc-windows-msvc.zip", zip_path)
+                with zipfile.ZipFile(zip_path) as zf:
+                    zf.extractall(root)
+                uv = root / "uv.exe"
+            subprocess.run([str(uv), "venv", "--python", "3.12",
+                            str(root / "venv")], check=True, timeout=600)
+            subprocess.run([str(uv), "pip", "install", "--python",
+                            str(py), "kokoro-onnx", "soundfile"],
+                           check=True, timeout=900)
+        base = ("https://github.com/thewh1teagle/kokoro-onnx/releases/"
+                "download/model-files-v1.0/")
+        if not model.exists():
+            urllib.request.urlretrieve(base + "kokoro-v1.0.onnx", model)
+        if not voices.exists():
+            urllib.request.urlretrieve(base + "voices-v1.0.bin", voices)
+    except Exception as exc:
+        return Reply(f"Kokoro voice install failed ({exc}). "
+                     "Piper voice still works as fallback. Tell Ziggy.",
+                     mood="think")
+    return Reply("New voice installed: Kokoro af_nova — yes, the voice "
+                 "is literally named Nova. Natural, warm, fully on "
+                 "your PC. Chat with me, Voice on.", mood="happy")
+
+
+def install_piper_voice() -> Reply:
     exe, model = piper_paths()
     root = exe.parent.parent
     root.mkdir(parents=True, exist_ok=True)

@@ -51,6 +51,45 @@ def speak(text: str, female: bool = False) -> None:
     if sys.platform != "win32":
         return
     try:
+        from .agent import kokoro_paths, piper_paths
+    except ImportError:
+        from agent import kokoro_paths, piper_paths
+    kpy, kmodel, kvoices = kokoro_paths()
+    if kpy.exists() and kmodel.exists() and kvoices.exists():
+        def _kokoro() -> None:
+            try:
+                import os as _os
+                import tempfile
+                import winsound
+                with tempfile.NamedTemporaryFile(
+                        suffix=".wav", delete=False) as fh:
+                    wav = fh.name
+                helper = Path(__file__).parent / "kokoro_speak.py"
+                result = subprocess.run(
+                    [str(kpy), str(helper), str(kmodel), str(kvoices),
+                     wav], input=text[:400].encode("utf-8"),
+                    timeout=120, capture_output=True,
+                    creationflags=getattr(subprocess,
+                                          "CREATE_NO_WINDOW", 0))
+                if result.returncode != 0 or not _os.path.exists(wav) \
+                        or _os.path.getsize(wav) < 1000:
+                    raise RuntimeError(
+                        result.stderr.decode("utf-8", "ignore")[:300])
+                winsound.PlaySound(wav, winsound.SND_FILENAME)
+            except Exception as exc:
+                try:
+                    (data_dir() / "voice.log").write_text(
+                        str(exc), encoding="utf-8")
+                except Exception:
+                    pass
+                _speak_piper(text, female)
+        threading.Thread(target=_kokoro, daemon=True).start()
+        return
+    _speak_piper(text, female)
+
+
+def _speak_piper(text: str, female: bool = False) -> None:
+    try:
         from .agent import piper_paths
     except ImportError:
         from agent import piper_paths
