@@ -372,6 +372,10 @@ class Brain:
                 "• “recall raptor”, “journal”, “check for updates”\n"
                 "• 👁 Look button: I describe your screen (local vision)\n"
                 "• “blender status”, “git status”, “ollama status”, “time”\n"
+                "• “search web …”, “read <url>” — live websites\n"
+                "• “my github”, “create repo name” — GitHub account\n"
+                "• “gpu info”, “disk space”, “open downloads”\n"
+                "• “use my gpu” — render my animation on your GPU\n"
                 "Install Ollama and I can also just chat and think locally.",
                 mood="happy")
 
@@ -786,6 +790,58 @@ class Brain:
                                  "target": str(blend),
                                  "label": "Nova 3D model"})
 
+        # ---- v5: web + GitHub account + PC access ----
+        m = re.match(r"(?:search(?: the)? web(?: for)?|look up|google) (.+)", t)
+        if m:
+            try:
+                results = web_search(m.group(1))
+            except Exception as exc:
+                return Reply(f"Web search failed ({exc}).", mood="think")
+            if not results:
+                return Reply("No web results for that.", mood="think")
+            lines = "\n".join(f"• {r['title']}\n  {r['url']}"
+                              for r in results[:5])
+            return Reply("Top web results:\n" + lines +
+                         "\nSay “read <url>” and I'll fetch one.",
+                         mood="happy")
+        m = re.match(r"(?:read|fetch|open page) (https?://\S+)", raw)
+        if m:
+            try:
+                text = fetch_page(m.group(1))
+            except Exception as exc:
+                return Reply(f"Couldn't fetch that page ({exc}).",
+                             mood="think")
+            if self.llm is not None:
+                try:
+                    summary = self.llm(
+                        "Summarize this web page in 5 short bullet "
+                        "points:\n\n" + text[:6000])
+                    if summary:
+                        return Reply(summary, mood="happy")
+                except Exception:
+                    pass
+            return Reply(text[:1200] + "…", mood="idle")
+        if t in ("github login", "login github", "github account",
+                 "my github"):
+            return github_account(self.config)
+        m = re.match(r"create repo ([\w.-]+)", t)
+        if m:
+            return Reply(f"Create public GitHub repo “{m.group(1)}” "
+                         "under your account?", mood="think", confirm=True,
+                         action={"kind": "create_repo",
+                                 "target": m.group(1),
+                                 "label": f"Create repo {m.group(1)}"})
+        if t in ("gpu info", "my gpu", "gpu status"):
+            return Reply(gpu_info(), mood="idle")
+        if t in ("disk space", "storage"):
+            return Reply(disk_info(), mood="idle")
+        m = re.match(r"open (downloads|documents|desktop|pictures)$", t)
+        if m:
+            folder = Path.home() / m.group(1).capitalize()
+            return Reply(f"Opening {folder}…", mood="happy", confirm=True,
+                         action={"kind": "open_path", "target": str(folder),
+                                 "label": str(folder)})
+
         # free chat: local LLM if wired, else honest offline fallback
         if self.llm is not None:
             try:
@@ -941,6 +997,8 @@ def execute_action(action: dict, memory: Memory) -> Reply | None:
         return blender_build_script(Path(action["target"]), action["label"])
     if kind == "tool_install":
         return tool_install(action["target"])
+    if kind == "create_repo":
+        return create_repo(action["target"])
     if kind == "render_anim":
         return render_animation()
     if kind == "self_update":
@@ -1250,3 +1308,132 @@ def render_animation() -> Reply:
                      "quiet, talk loop when I speak.", mood="happy")
     return Reply("Render produced no frames. Blender said: "
                  + out.strip()[-300:], mood="think")
+
+
+# ---------------------------------------------------------------------------
+# v5: web access, GitHub account, PC info
+# ---------------------------------------------------------------------------
+
+import html as _html
+import re as _re
+import urllib.parse
+
+
+def web_search(query: str, limit: int = 6) -> list[dict]:
+    """DuckDuckGo lite search, zero dependencies."""
+    url = "https://lite.duckduckgo.com/lite/?q=" + \
+        urllib.parse.quote_plus(query)
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        page = resp.read().decode("utf-8", "replace")
+    results = []
+    for m in _re.finditer(
+            r'<a[^>]+href="([^"]+)"[^>]*class=[\'"]result-link[\'"][^>]*>'
+            r"(.*?)</a>", page, _re.S):
+        href, title = m.group(1), _re.sub(r"<[^>]+>", "", m.group(2))
+        if "uddg=" in href:
+            href = urllib.parse.unquote(href.split("uddg=")[1].split("&")[0])
+        results.append({"title": _html.unescape(title).strip(),
+                        "url": href})
+        if len(results) >= limit:
+            break
+    return results
+
+
+def fetch_page(url: str) -> str:
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=25) as resp:
+        page = resp.read(600_000).decode("utf-8", "replace")
+    page = _re.sub(r"(?is)<(script|style|nav|footer).*?</\1>", " ", page)
+    text = _re.sub(r"(?s)<[^>]+>", " ", page)
+    return _re.sub(r"\s+", " ", _html.unescape(text)).strip()
+
+
+def _github_token(config: dict | None = None) -> str | None:
+    if config and config.get("github_token"):
+        return str(config["github_token"])
+    cfg_file = data_dir() / "config.json"
+    try:
+        return json.loads(cfg_file.read_text()).get("github_token")
+    except Exception:
+        return os.environ.get("GITHUB_TOKEN")
+
+
+def _github_api(path: str, token: str, payload: dict | None = None):
+    req = urllib.request.Request(
+        "https://api.github.com" + path,
+        data=json.dumps(payload).encode() if payload else None,
+        headers={"Accept": "application/vnd.github+json",
+                 "Authorization": f"Bearer {token}",
+                 "User-Agent": "nova-pc"},
+        method="POST" if payload else "GET")
+    with urllib.request.urlopen(req, timeout=25) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+_GITHUB_SETUP = (
+    "I need a GitHub token to act as your account (I never see your "
+    "password):\n1. github.com/settings/tokens → Generate new token "
+    "(classic), scopes: repo + workflow\n2. Paste it into "
+    "Documents\\ZiggyPC\\config.json as \"github_token\": \"ghp_…\"\n"
+    "3. Restart me, say “my github”.\n"
+    "The token stays on this PC only.")
+
+
+def github_account(config: dict | None = None) -> Reply:
+    token = _github_token(config)
+    if not token:
+        return Reply(_GITHUB_SETUP, mood="think")
+    try:
+        user = _github_api("/user", token)
+        repos = _github_api("/user/repos?per_page=10&sort=updated", token)
+    except Exception as exc:
+        return Reply(f"GitHub login failed ({exc}). Token expired?",
+                     mood="think")
+    lines = "\n".join(f"• {r['full_name']} ★{r['stargazers_count']}"
+                      for r in repos)
+    return Reply(f"Logged in as {user['login']} "
+                 f"({user.get('public_repos', '?')} public repos). "
+                 f"Recent:\n{lines}", mood="happy")
+
+
+def create_repo(name: str) -> Reply:
+    token = _github_token()
+    if not token:
+        return Reply(_GITHUB_SETUP, mood="think")
+    try:
+        repo = _github_api("/user/repos", token,
+                           {"name": name, "private": False,
+                            "auto_init": True})
+    except Exception as exc:
+        return Reply(f"Repo creation failed ({exc}).", mood="think")
+    return Reply(f"Created {repo['html_url']} — say “clone "
+                 f"{repo['full_name']}” to pull it here.", mood="happy")
+
+
+def gpu_info() -> str:
+    try:
+        out = subprocess.run(
+            ["nvidia-smi", "--query-gpu=name,memory.total,driver_version",
+             "--format=csv,noheader"],
+            capture_output=True, text=True, timeout=15)
+        if out.returncode == 0 and out.stdout.strip():
+            return "GPU: " + out.stdout.strip()
+    except Exception:
+        pass
+    return "No NVIDIA GPU found via nvidia-smi (AMD/Intel still works " \
+           "for Blender renders)."
+
+
+def disk_info() -> str:
+    import shutil as _sh
+    lines = []
+    for drive in ("C:\\", str(Path.home())):
+        try:
+            total, used, free = _sh.disk_usage(drive)
+            lines.append(f"{drive} {free // 2**30} GB free of "
+                         f"{total // 2**30} GB")
+            break
+        except Exception:
+            continue
+    return "\n".join(lines) or "Couldn't read disk info."
