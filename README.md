@@ -521,3 +521,16 @@ before producing anything, chat auto-falls-back to Qwen and
 says so in the reply — never a silent swap. VRAM guard: while
 Gemma is active, expressive voice latency routes balanced
 (Kokoro first clause) so brain + voice fit the card.
+
+### v5.4.1: Gemma VRAM guard, actually guarding
+
+Audit of v5.4.0 before Cat's first Gemma install found the
+guard incomplete: it downgraded expressive voice to balanced,
+but balanced still runs the GPU expressive engine
+(Chatterbox/Qwen TTS) for everything after the first clause,
+and prewarm loaded that engine into VRAM on every message.
+While Gemma is the brain, speech now routes fast
+(Kokoro-only, af_nova) and prewarm skips the GPU voice
+entirely. Per-brain first-audio timing also now records the
+brain that actually answered, so a Gemma pick that fell back
+to Qwen no longer logs Qwen's timing as Gemma's.

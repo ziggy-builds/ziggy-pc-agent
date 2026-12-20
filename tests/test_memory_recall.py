@@ -123,7 +123,7 @@ class MemoryRecallTests(unittest.TestCase):
         self.assertIn("volcano level", reply.text)
 
     def test_version(self):
-        self.assertEqual(A.VERSION, "5.4.0")
+        self.assertEqual(A.VERSION, "5.4.1")
 
 
 if __name__ == "__main__":

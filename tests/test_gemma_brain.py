@@ -85,7 +85,7 @@ class GemmaBrainTests(unittest.TestCase):
                 A, "ollama_models", return_value=[A.GEMMA_MODEL]):
             reply = brain.handle("brain gemma")
         self.assertIn("VRAM guard", reply.text)
-        self.assertIn("balanced", reply.text)
+        self.assertIn("Kokoro-fast", reply.text)
 
     def _factory(self, calls, fail=()):
         def factory(model, endpoint, persona=None, num_ctx=None):
@@ -203,8 +203,37 @@ class GemmaBrainTests(unittest.TestCase):
             reply = A.install_gemma_brain()
         self.assertIn("already downloaded", reply.text)
 
+    def test_vram_guard_forces_kokoro_fast_not_balanced(self):
+        # v5.4.1: balanced still runs the GPU expressive engine
+        # after the first clause, so Gemma must force fast.
+        from ziggy_pc.app import (_effective_voice_mode,
+                                  _gpu_voice_to_warm)
+        for mode in ("expressive", "balanced", "fast"):
+            cfg = {"brain_choice": "gemma", "voice_latency": mode}
+            self.assertEqual(_effective_voice_mode(cfg), "fast")
+        cfg = {"brain_choice": "qwen", "voice_latency": "balanced"}
+        self.assertEqual(_effective_voice_mode(cfg), "balanced")
+        # Prewarm must not load GPU voice into Gemma's VRAM.
+        self.assertIsNone(_gpu_voice_to_warm(
+            {"brain_choice": "gemma", "voice_engine": "auto"}))
+        self.assertIsNone(_gpu_voice_to_warm(
+            {"brain_choice": "gemma", "voice_engine": "qwen"}))
+        self.assertEqual(_gpu_voice_to_warm(
+            {"brain_choice": "qwen", "voice_engine": "auto"}),
+            "chatterbox")
+
+    def test_guard_wording_matches_routing(self):
+        brain, _ = self._brain("guard1")
+        reply = brain.handle("install gemma brain")
+        self.assertIn("Kokoro-fast", reply.text)
+        self.assertNotIn("routes balanced", reply.text)
+        with mock.patch.object(A, "ollama_models",
+                               return_value=[A.GEMMA_MODEL]):
+            reply = brain.handle("brain gemma")
+        self.assertIn("Kokoro-fast", reply.text)
+
     def test_version(self):
-        self.assertEqual(A.VERSION, "5.4.0")
+        self.assertEqual(A.VERSION, "5.4.1")
 
 
 if __name__ == "__main__":

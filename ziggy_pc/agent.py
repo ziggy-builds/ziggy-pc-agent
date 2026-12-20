@@ -42,7 +42,7 @@ except ImportError:  # direct script use
     from status import STATUS
 
 APP_NAME = "ZiggyPC"
-VERSION = "5.4.0"
+VERSION = "5.4.1"
 
 # Switchable chat brains (v5.4.0). Qwen stays the safe default /
 # fallback; Gemma 4 12B QAT is the smarter-but-tight option on an
@@ -878,21 +878,13 @@ class Brain:
                 f"to {brain_model('qwen', self.config)} and say so "
                 "until you say 'install gemma brain'.")
         if choice == "gemma":
-            latency = str(self.config.get(
-                "voice_latency", "balanced")).lower()
-            engine = str(self.config.get(
-                "voice_engine", "auto")).lower()
-            if latency == "expressive" or engine == "qwen":
-                lines.append(
-                    "VRAM guard: Gemma (~7.2 GB) plus expressive "
-                    "voice is tight on your 8 GB card, so speech "
-                    "routes balanced (Kokoro first clause) while "
-                    "Gemma is my brain.")
-            else:
-                lines.append(
-                    "Heads-up: Gemma is tight on your 8 GB card "
-                    "next to the voice engines — if replies feel "
-                    "slow, 'brain qwen' swaps back instantly.")
+            lines.append(
+                "VRAM guard: Gemma (~7.2 GB) leaves no room for "
+                "the GPU voice engines on your 8 GB card, so "
+                "speech routes Kokoro-fast (af_nova, no "
+                "Chatterbox/Qwen TTS) while Gemma is my brain. "
+                "If replies still feel slow, 'brain qwen' swaps "
+                "back instantly.")
         return Reply(" ".join(lines), mood="happy")
 
     def _brain_status(self) -> Reply:
@@ -3846,8 +3838,8 @@ class Brain:
                 "one time) as a second, switchable chat brain? "
                 "It's smarter than qwen3:8b at instructions and "
                 "reasoning, but tight on your 8 GB card next to "
-                "the voice engines — expressive voice routes "
-                "balanced while Gemma is active, and chat falls "
+                "the voice engines — speech routes Kokoro-fast "
+                "while Gemma is active, and chat falls "
                 "back to Qwen (and says so) if Gemma is missing "
                 "or errors. Nothing changes until you then say "
                 "'brain gemma'; 'brain qwen' swaps back. Coder "

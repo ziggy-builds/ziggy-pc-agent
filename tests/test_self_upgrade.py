@@ -158,7 +158,7 @@ class UpgradeBase(unittest.TestCase):
 
 class ProposalTests(UpgradeBase):
     def test_version(self):
-        self.assertEqual(VERSION, "5.4.0")
+        self.assertEqual(VERSION, "5.4.1")
 
     def test_propose_picks_top_and_acts_on_nothing(self):
         reply = self.brain.handle("propose an upgrade")

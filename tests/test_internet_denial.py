@@ -169,7 +169,7 @@ class InternetDenialTests(unittest.TestCase):
         self.assertIn("I do have internet", reply.text)
 
     def test_version(self):
-        self.assertEqual(A.VERSION, "5.4.0")
+        self.assertEqual(A.VERSION, "5.4.1")
 
 
 if __name__ == "__main__":

@@ -450,6 +450,30 @@ def voice_engine_state() -> dict:
     return state
 
 
+def _effective_voice_mode(cfg: dict) -> str:
+    """Latency mode actually used for speech. While Gemma is the
+    brain, force fast (Kokoro-only): balanced still runs the GPU
+    expressive engine (Chatterbox/Qwen TTS) for everything after
+    the first clause, which does not fit beside Gemma (~7.2 GB)
+    on an 8 GB card — the v5.4.0 guard downgraded expressive to
+    balanced and left that load in place."""
+    mode = str(cfg.get("voice_latency", "balanced")).lower()
+    if str(cfg.get("brain_choice", "qwen")).lower() == "gemma":
+        return "fast"
+    return mode
+
+
+def _gpu_voice_to_warm(cfg: dict) -> str | None:
+    """GPU expressive engine prewarm should load, or None. While
+    Gemma is the brain, warming Chatterbox/Qwen TTS would claim
+    the VRAM Gemma needs before she even speaks."""
+    if str(cfg.get("brain_choice", "qwen")).lower() == "gemma":
+        return None
+    engine = str(cfg.get("voice_engine", "auto")).lower()
+    return {"auto": "chatterbox", "chatterbox": "chatterbox",
+            "qwen": "qwen"}.get(engine)
+
+
 def prewarm_voice() -> None:
     """Warm Kokoro + the selected expressive engine in the
     background. Called at startup (voice on), on Voice toggle,
@@ -461,16 +485,13 @@ def prewarm_voice() -> None:
         return
     prewarm_voice._busy = True
     cfg = load_config()
-    engine = str(cfg.get("voice_engine", "auto")).lower()
 
     def work() -> None:
         try:
             warm = []
             if _KOKORO.warm():
                 warm.append("kokoro")
-            gpu = {"auto": "chatterbox",
-                   "chatterbox": "chatterbox",
-                   "qwen": "qwen"}.get(engine)
+            gpu = _gpu_voice_to_warm(cfg)
             if gpu and _GPU_VOICE_CLIENTS[gpu].warm():
                 warm.append(gpu)
             if warm:
@@ -723,17 +744,18 @@ _SAPI_PROC = {"proc": None}
 
 def _speech_worker() -> None:
     while True:
-        gen, text, female, mood, sent_at = _SPEECH_QUEUE.get()
+        item = _SPEECH_QUEUE.get()
+        gen, text, female, mood, sent_at = item[:5]
+        # Brain that actually answered (v5.4.1): a Gemma pick that
+        # fell back to Qwen must not log its timing as Gemma's.
+        queued_brain = item[5] if len(item) > 5 else None
         if gen != _SPEECH_GEN["n"]:
             continue  # stale: Cat already moved on
         cfg = load_config()
         engine = str(cfg.get("voice_engine", "auto")).lower()
-        mode = str(cfg.get("voice_latency", "balanced")).lower()
-        brain = str(cfg.get("brain_choice", "qwen")).lower()
-        if brain == "gemma" and mode == "expressive":
-            # VRAM guard (v5.4.0): Gemma ~7.2 GB + expressive
-            # voice does not fit an 8 GB card comfortably.
-            mode = "balanced"
+        mode = _effective_voice_mode(cfg)
+        brain = str(queued_brain or cfg.get(
+            "brain_choice", "qwen")).lower()
 
         heard = {"done": False}
 
@@ -800,7 +822,8 @@ def begin_speech() -> int:
 
 def speak(text: str, female: bool = False, mood: str = "idle",
           gen: int | None = None,
-          sent_at: float | None = None) -> None:
+          sent_at: float | None = None,
+          brain: str | None = None) -> None:
     """Queue speech (a clause or a whole reply). Without gen, this
     is a new reply and interrupts previous speech; streamed
     clauses pass their reply's gen so they queue in order."""
@@ -820,7 +843,7 @@ def speak(text: str, female: bool = False, mood: str = "idle",
     _ensure_speech_worker()
     _SPEECH_QUEUE.put((gen, text, female, mood,
                        sent_at if sent_at is not None
-                       else time.time()))
+                       else time.time(), brain))
 
 
 def _speak_piper(text: str, female: bool = False) -> bool:
@@ -1271,7 +1294,8 @@ class ZiggyWindow:
 
     def _say(self, who: str, text: str, mood: str = "idle",
              preview: str | None = None,
-             speak_it: bool = True) -> None:
+             speak_it: bool = True,
+             brain: str | None = None) -> None:
         self.bubble.configure(state="normal")
         self.bubble.insert("end", f"{who}: {text}\n")
         if preview:
@@ -1288,7 +1312,8 @@ class ZiggyWindow:
         self.mood = mood
         self.mood_until = time.time() + 4.0
         if speak_it and who == self.name and self.cfg.get("voice"):
-            speak(text, female=(self.name == "Nova"), mood=mood)
+            speak(text, female=(self.name == "Nova"), mood=mood,
+                  brain=brain)
 
     def _attach(self) -> None:
         from tkinter import filedialog
@@ -1386,7 +1411,9 @@ class ZiggyWindow:
             if voice_on and _speech_clean(clause):
                 streamed["any"] = True
                 speak(clause, female=(self.name == "Nova"),
-                      mood="talk", gen=gen, sent_at=sent_at)
+                      mood="talk", gen=gen, sent_at=sent_at,
+                      brain=getattr(self.brain.llm,
+                                    "active_brain", None))
 
         def work() -> None:
             try:
@@ -1413,7 +1440,9 @@ class ZiggyWindow:
         # Streamed clauses already spoke during generation; the
         # bubble still gets the full text, voice doesn't repeat it.
         self._say(self.name, reply.text, mood=reply.mood,
-                  preview=reply.preview, speak_it=not streamed)
+                  preview=reply.preview, speak_it=not streamed,
+                  brain=getattr(self.brain.llm,
+                                "active_brain", None))
         if not reply.action:
             return
         action = reply.action
