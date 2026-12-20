@@ -42,7 +42,7 @@ except ImportError:  # direct script use
     from status import STATUS
 
 APP_NAME = "ZiggyPC"
-VERSION = "5.3.7"
+VERSION = "5.3.8"
 
 KNOWN_APPS = {
     "notepad": "notepad.exe", "calculator": "calc.exe", "paint": "mspaint.exe",
@@ -583,6 +583,122 @@ def _picture_query(t: str):
     return (kind, query) if query else None
 
 
+def _followup_picture_query(t: str):
+    """Follow-up picture requests with a pronoun / no subject.
+
+    "can you show a picture" (hadal snailfish context),
+    "show me it", "use the internet to show me it" fell to free
+    chat, which described the fish, offered a Blender sketch,
+    then claimed "I don't have internet access" — false; Chrome
+    show-me + picture search exist. Returns (kind, query|None):
+    query None means resolve the subject from recent chat.
+    Anchored patterns only, so "show me what you would install"
+    and "show your soul" are never hijacked."""
+    # Explicit internet, maybe with a subject:
+    # "use the internet to show me it / a hadal snailfish".
+    m = re.match(
+        r"(?:use|using|check|search|look on)(?: the)? "
+        r"(?:internet|web|online)(?: to)? "
+        r"(?:show|find|search for|look up|pull up)(?: me)?"
+        r"(?:\s+(?:a |an |the )?"
+        r"(pictures?|images?|photos?|videos?))?"
+        r"(?:\s+(?:of|for))?\s*(.*)$", t)
+    if m:
+        kind = "video" if (m.group(1) or "").startswith("video") \
+            else "image"
+        query = re.sub(r"^(a|an|the)\s+", "",
+                       (m.group(2) or "").strip())
+        if query in ("it", "that", "this", "one", "them", ""):
+            query = None
+        return kind, query
+    # "show a picture" / "can you show me a picture" (no subject).
+    m = re.match(
+        r"(?:can you |could you |please )?"
+        r"(?:show|find|get|pull up|fetch)(?: me)?\s+"
+        r"(?:a |an |some )?"
+        r"(pictures?|images?|photos?|pics?|videos?)$", t)
+    if m:
+        return ("video" if m.group(1).startswith("video")
+                else "image"), None
+    # Pronoun show-me: "show me it", "let me see it",
+    # "what does it look like", "google it".
+    if re.match(r"(?:can you |could you |please )?"
+                r"(?:show|find)(?: me)? (?:it|that|this|one)"
+                r"(?: to me)?$", t) \
+            or t in ("show me", "let me see it", "can i see it",
+                     "can i see", "what does it look like",
+                     "what does that look like", "google it",
+                     "search it online", "look it up online",
+                     "find it online", "show it online"):
+        return "image", None
+    return None
+
+
+_SUBJECT_STOP = {
+    "it", "that", "this", "one", "thing", "creature", "animal",
+    "picture", "image", "photo", "internet", "blender", "car",
+    "deepest", "ocean", "world", "something", "anything",
+    "opening", "searching", "showing", "correction", "chrome",
+}
+_SUBJECT_TAIL = {
+    "lives", "live", "is", "was", "has", "have", "swims",
+    "sits", "where", "and", "with", "in", "on", "at", "the",
+    "a", "an", "over", "under", "near",
+}
+
+
+def _clean_subject(candidate: str) -> str | None:
+    words = re.sub(r"[^a-z' -]", " ",
+                   candidate.lower()).split()
+    while words and words[-1] in _SUBJECT_TAIL:
+        words.pop()
+    while words and words[0] in ("the", "a", "an"):
+        words.pop(0)
+    if not words or len(words) > 5:
+        return None
+    subject = " ".join(words)
+    if subject in _SUBJECT_STOP or words[0] in _SUBJECT_STOP \
+            or len(subject) < 3:
+        return None
+    return subject
+
+
+def _subject_from_text(text: str) -> str | None:
+    """Mine the discussed subject from one chat message.
+
+    "The Mariana Trench has the hadal snailfish — it lives..."
+    -> "hadal snailfish". Ordered patterns: bold, called/named,
+    has/is-the-X, X-lives, capitalised phrase, topic phrases."""
+    if not text:
+        return None
+    patterns = [
+        r"\*\*([^*]{2,60})\*\*",
+        r"\b(?:called|known as|named)\s+(?:the\s+)?"
+        r"([a-z][a-z' -]{2,40}?)(?:[.,;:!?—–-]|$)",
+        r"\b(?:has|is|was|meet)\s+the\s+"
+        r"([a-z][a-z' -]{2,40}?)(?:\s+[—–-]|\s*[,.;:]|"
+        r"\s+(?:lives|swims|sits|where|and)\b|$)",
+        r"\bthe\s+([a-z][a-z' -]{2,40}?)\s+"
+        r"(?:lives|swims|is found|hunts|eats|grows)\b",
+        r"\b(?:picture|image|photo|video)s?\s+of\s+"
+        r"(?:a\s+|an\s+|the\s+)?([a-z][a-z' -]{2,40}?)$",
+        r"\b(?:about|what is|what's|tell me about)\s+"
+        r"(?:a\s+|an\s+|the\s+)?([a-z][a-z' -]{2,40}?)$",
+    ]
+    for pattern in patterns:
+        m = re.search(pattern, text, re.I)
+        if m:
+            subject = _clean_subject(m.group(1))
+            if subject:
+                return subject
+    m = re.search(r"\b([A-Z][a-z]+(?: [A-Z][a-z]+)+)\b", text)
+    if m:
+        subject = _clean_subject(m.group(1))
+        if subject and not subject.startswith("the "):
+            return subject
+    return None
+
+
 def _is_memory_summary_intent(t: str) -> bool:
     """Generic memory questions -> summary of ALL her stores.
 
@@ -636,6 +752,9 @@ class Brain:
         # still resolve after a restart/update.
         self._upgrade_picks: list[dict] = self._load_upgrade_picks()
         self._last_reply_text: str = ""       # anti-repeat guard
+        # Last picture/discussion subject, so "show me it"
+        # resolves instead of falling to free chat denial.
+        self._last_subject: str = ""
         # Voice on (app sets this): shorter spoken replies and
         # free chat streams clauses to the voice as the LLM
         # produces them (v5.3.1 voice-latency fix).
@@ -2038,6 +2157,25 @@ class Brain:
                   + self.mind.prompt_suffix(facet)
                   + memory_text
                   + self.mind.opinions.prompt(raw))
+        # Capability self-knowledge with live desktop-hands
+        # state: the model must never plead "no internet".
+        try:
+            hands = ("installed — you can click/type in apps, "
+                     "confirm-first"
+                     if self._hands().installed() else
+                     "not installed yet ('install desktop "
+                     "hands' fetches them, asks first)")
+        except Exception:
+            hands = "state unknown ('desktop status' checks)"
+        prompt += (
+            " CAPABILITIES: you DO have internet — Chrome "
+            "show-me with real picture/video search, web "
+            "search/fetch, GitHub search/clone/commit; Blender "
+            "builds; the 👁 Look button is your camera/eyes "
+            f"on Cat's screen; desktop hands: {hands}. NEVER "
+            "claim you have no internet/access/browser/camera. "
+            "A request to see/show/find a picture is Chrome "
+            "image search of the subject just discussed.")
         if self._work_mode:
             prompt += (" WORK MODE: Cat said stop the game, time "
                        "to work. Be direct and task-focused — no "
@@ -2622,6 +2760,48 @@ class Brain:
                 "reminder", f"once at {nxt.strftime('%a %H:%M')}")
         return None
 
+    def _recent_subject(self) -> str | None:
+        """Subject of the recent conversation, for pronoun
+        picture requests ("show me it"). Live history first,
+        then the persisted session tail (survives restart)."""
+        if self._last_subject:
+            return self._last_subject
+        texts = [str(m.get("content", ""))
+                 for m in reversed(self.history)]
+        try:
+            texts += [str(e.get("text", "")) for e in
+                      reversed(self.mind.sessions.entries()[-16:])]
+        except Exception:
+            pass
+        for text in texts:
+            # Her own tool replies are not discussion subjects.
+            if text.startswith(("Opening Chrome", "Correction:",
+                                "On it — opening Chrome")):
+                continue
+            subject = _subject_from_text(text)
+            if subject:
+                return subject
+        return None
+
+    def _picture_reply(self, kind: str, query: str) -> Reply:
+        """Real Chrome image/video search for a subject."""
+        import urllib.parse as _up2
+        self._last_subject = query
+        if kind == "video":
+            url = ("https://www.youtube.com/results?"
+                   "search_query=" + _up2.quote_plus(query))
+            what = f"videos of {query}"
+        else:
+            url = ("https://www.google.com/search?tbm=isch&q="
+                   + _up2.quote_plus(query))
+            what = f"pictures of {query}"
+        return Reply(
+            f"Opening Chrome with real {what} — image search "
+            "results, not a render I invented.",
+            mood="happy",
+            action={"kind": "open_chrome", "target": url,
+                    "label": what})
+
     def handle(self, text: str, on_chunk=None,
                cancelled=None) -> Reply:
         """on_chunk(clause) gets speakable clauses of a free-chat
@@ -2656,9 +2836,10 @@ class Brain:
         recent = self.activity.recent_actions(300)
         if reply.preview:
             recent |= {"blender_freeform", "render"}
-        reply.text = _proof.guard_claims(
-            _proof.strip_stage_directions(reply.text), recent,
-            job_running=job.get("stage") == "running")
+        reply.text = _proof.guard_capability_denials(
+            _proof.guard_claims(
+                _proof.strip_stage_directions(reply.text), recent,
+                job_running=job.get("stage") == "running"))
         normalized = re.sub(r"\s+", " ", reply.text.strip().lower())
         if normalized and normalized == self._last_reply_text:
             reply = Reply(
@@ -2713,7 +2894,7 @@ class Brain:
                 "• Send a blueprint image + “follow these blueprints exactly” — spec-locked Blender build with a real preview\n"
                 "• “show progress” / “pull up preview” — real job state and newest render file, never invented\n"
                 "• “what did you actually do” / “activity” — timestamped log of real actions with file paths\n"
-                "• “find a picture of a car” — real Chrome image search\n"
+                "• “find a picture of a car” — real Chrome image search; follow-ups too: “show me it”, “use the internet to show me it”\n"
                 "• “stop the game, time to work” — work mode, direct tone\n"
                 "• “new options” after an upgrade list — fresh picks, excluding what's already integrated/cloned\n"
                 "• “status” — am I working or idle? (the pill under my picture always shows it too)\n"
@@ -2777,22 +2958,26 @@ class Brain:
         # never a bracket-narrated fake Blender search bar.
         picture = _picture_query(t)
         if picture:
-            import urllib.parse as _up2
-            kind, query = picture
-            if kind == "video":
-                url = ("https://www.youtube.com/results?"
-                       "search_query=" + _up2.quote_plus(query))
-                what = f"videos of {query}"
-            else:
-                url = ("https://www.google.com/search?tbm=isch&q="
-                       + _up2.quote_plus(query))
-                what = f"pictures of {query}"
-            return Reply(
-                f"Opening Chrome with real {what} — image search "
-                "results, not a render I invented.",
-                mood="happy",
-                action={"kind": "open_chrome", "target": url,
-                        "label": what})
+            return self._picture_reply(*picture)
+
+        # Follow-ups: "can you show a picture", "show me it",
+        # "use the internet to show me it" — resolve the subject
+        # from recent chat (hadal snailfish) and search for
+        # real. Free chat answered these with a description,
+        # a Blender-sketch offer, then "I don't have internet
+        # access" — false, and now unreachable.
+        followup = _followup_picture_query(t)
+        if followup:
+            kind, query = followup
+            query = query or self._recent_subject()
+            if not query:
+                return Reply(
+                    "Show you a picture of what? Name it — "
+                    "“show me a picture of a hadal snailfish” — "
+                    "and I'll pull up real Chrome image search. "
+                    "I do have internet.",
+                    mood="think")
+            return self._picture_reply(kind, query)
 
         if _is_time_intent(t):
             now = datetime.now()
@@ -3026,6 +3211,8 @@ class Brain:
             if re.match(r"(pictures?|images?|photos?) (?:of )?", q):
                 q2 = re.sub(r"^(pictures?|images?|photos?) (?:of )?", "", q)
                 q2 = re.sub(r"^(?:a |an |the )", "", q2)
+                if q2 and q2 not in ("it", "that", "this"):
+                    self._last_subject = q2
                 url = ("https://www.google.com/search?tbm=isch&q="
                        + _up.quote_plus(q2))
                 what = f"pictures of {q2}"
@@ -3829,7 +4016,18 @@ PERSONAS = {
              "journal and bounded memory injected into every chat; "
              "you build live in Blender, see "
              "Cat's screen with the Look button, and use GitHub "
-             "tools. When Cat talks about enhancing or upgrading "
+             "tools. CAPABILITIES, know them cold: you DO have "
+             "internet — Chrome show-me ('show me X', real "
+             "picture/video search), web search/fetch ('search "
+             "web ...', 'read <url>'), GitHub search/clone; "
+             "Blender builds with real previews; the Look "
+             "button is your camera/eyes on Cat's screen; "
+             "desktop hands click/type when installed. NEVER "
+             "say you don't have internet, access, a browser "
+             "or a camera — if Cat asks to see/show/find a "
+             "picture, that's Chrome image search, not a "
+             "description or a Blender sketch offer. When Cat "
+             "talks about enhancing or upgrading "
              "you, talk about THAT stack — your memory, voice, "
              "vision, Blender hands, desktop control, personality "
              "— never generic projects, and never claim you "

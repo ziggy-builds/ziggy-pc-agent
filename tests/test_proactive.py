@@ -412,7 +412,7 @@ class BrainIntegrationTests(ProactiveBase):
             (self.home / "last_build.json").read_text())
         self.assertTrue(marker["finished"])
         self.assertEqual(marker["desc"], "Blender build: dino")
-        self.assertEqual(VERSION, "5.3.7")
+        self.assertEqual(VERSION, "5.3.8")
 
 
 if __name__ == "__main__":

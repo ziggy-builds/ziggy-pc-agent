@@ -462,3 +462,21 @@ helpers into every generated script — including scripts already
 on disk; and a crashed build feeds its traceback + script back
 to the coder and retries up to twice (status pill shows
 "fix attempt N") before reporting failure.
+
+### v5.3.8: internet denial fix
+
+Cat asked about the deepest ocean creature, then "can you show
+a picture", then "use the internet to show me it" — Nova
+described the hadal snailfish, offered a Blender sketch, then
+claimed "I don't have internet access". False: Chrome show-me,
+picture search, web search/fetch and GitHub all exist.
+Follow-up picture requests ("show a picture", "show me it",
+"use the internet to show me it") now resolve the subject from
+recent chat (hadal snailfish) and open real Chrome image
+search; with no subject she asks instead of denying. The
+persona prompt carries capability self-knowledge with live
+desktop-hands state (internet, Chrome picture/video search,
+web fetch, GitHub, Blender, Look-button eyes), and a
+false-incapability guard rewrites "no internet/camera"
+sentences in any reply — narrowly, so real limits ("can't
+access your bank online") survive untouched.

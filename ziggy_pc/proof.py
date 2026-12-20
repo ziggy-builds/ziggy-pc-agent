@@ -128,6 +128,48 @@ def strip_stage_directions(text: str) -> str:
     return cleaned.strip()
 
 
+# False-incapability denials: Nova HAS internet (Chrome
+# show-me, picture/video search, web search/fetch, GitHub) and
+# eyes (Look button on the screen). "I don't have internet
+# access" / "I don't have a camera" as an excuse is rewritten
+# with the truth. Narrow patterns only — "I can't access your
+# bank online" is a real limit and must not be rewritten.
+_DENIAL_RE = re.compile(
+    r"\bI\s+(?:don't|do not|can't|cannot|can not|haven't got|"
+    r"have no)\s+(?:have\s+|got\s+)?(?:access\s+to\s+)?"
+    r"(?:the\s+|an\s+|a\s+)?"
+    r"(?:internet|web|browser|chrome|camera|eyes)\b"
+    r"|\bI\s+(?:don't|do not|can't|cannot)\s+"
+    r"(?:browse(?:\s+the\s+(?:web|internet))?|"
+    r"get online|go online|search online|use the internet)\b"
+    r"|\bI(?:'m| am)\s+(?:offline|not connected)\b"
+    r"|\bno internet access\b"
+    r"|\bwithout internet access\b",
+    re.I)
+
+_DENIAL_CORRECTION = (
+    "Correction: I do have internet — Chrome show-me with "
+    "picture/video search, web search/fetch and GitHub — and "
+    "my eyes are the 👁 Look button on your screen. Say "
+    "“show me a picture of it” and I'll pull it up for real.")
+
+
+def guard_capability_denials(text: str) -> str:
+    """Rewrite false 'no internet/camera' sentences with the
+    real capability. Show/search requests are routed to the
+    actual tool before free chat; this catches the rest."""
+    parts = re.split(r"(?<=[.!?])(\s+)", text)
+    sentences = parts[::2]
+    separators = parts[1::2]
+    out = []
+    for i, sentence in enumerate(sentences):
+        if i:
+            out.append(separators[i - 1])
+        out.append(_DENIAL_CORRECTION
+                   if _DENIAL_RE.search(sentence) else sentence)
+    return "".join(out).strip()
+
+
 def guard_claims(text: str, recent: set[str],
                  job_running: bool = False) -> str:
     """Past-tense action claims need a matching recent activity

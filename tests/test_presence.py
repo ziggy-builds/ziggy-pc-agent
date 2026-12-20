@@ -101,7 +101,7 @@ class ToggleTests(unittest.TestCase):
         self.assertTrue(brain.config["animation"])
 
     def test_version(self):
-        self.assertEqual(A.VERSION, "5.3.7")
+        self.assertEqual(A.VERSION, "5.3.8")
 
 
 if __name__ == "__main__":
