@@ -235,3 +235,49 @@ class V473Tests(unittest.TestCase):
             extract_code_block("Here:\n```python\nimport bpy\nx = 1"),
             "import bpy\nx = 1")
         self.assertEqual(extract_code_block("import bpy"), "import bpy")
+
+
+class VoiceTextTests(unittest.TestCase):
+    def test_laughter_becomes_tag(self):
+        from ziggy_pc.voice_text import expressive_text, strip_tags
+        out = expressive_text("Hahaha, that worked first try!", "happy")
+        self.assertIn("[laugh]", out)
+        self.assertNotIn("Hahaha", out)
+        self.assertNotIn("[", strip_tags(out))
+
+    def test_mood_tags_are_sparing_and_deterministic(self):
+        from ziggy_pc.voice_text import expressive_text
+        line = "Done! The build is ready and it looks great!"
+        self.assertEqual(expressive_text(line, "happy"),
+                         expressive_text(line, "happy"))
+        plain = "The file is in your Documents folder."
+        self.assertEqual(expressive_text(plain, "idle"), plain)
+
+    def test_clean_reply_keeps_cues_drops_markdown(self):
+        from ziggy_pc.voice_text import clean_reply, expressive_text
+        out = expressive_text(
+            clean_reply("**Done** *sigh* that was close... haha"), "idle")
+        self.assertIn("[sigh]", out)
+        self.assertIn("[laugh]", out)
+        self.assertNotIn("*", out)
+
+    def test_sentence_split_first_chunk_short(self):
+        from ziggy_pc.voice_text import split_sentences
+        text = ("Short one. " + "This is a much longer sentence that "
+                "keeps going with more and more detail about the build "
+                "and everything in it. ") * 3
+        chunks = split_sentences(text.strip())
+        self.assertGreater(len(chunks), 1)
+        self.assertLessEqual(len(chunks[0]), 160)
+        self.assertTrue(all(len(c) <= 300 for c in chunks))
+
+    def test_expressive_voice_commands(self):
+        brain = Brain(Memory(Path(os.environ["ZIGGY_PC_HOME"]) / "mv.json"))
+        reply = brain.handle("install expressive voice")
+        self.assertTrue(reply.confirm)
+        self.assertEqual(reply.action["kind"], "install_expressive_voice")
+        reply = brain.handle("voice engine kokoro")
+        self.assertIn("kokoro", reply.text)
+        reply = brain.handle("voice status")
+        self.assertIn("Chatterbox", reply.text)
+        self.assertIn("Kokoro", reply.text)

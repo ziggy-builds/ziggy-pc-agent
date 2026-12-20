@@ -31,7 +31,8 @@ def load_config() -> dict:
            "vision_model": "qwen3-vl:4b-instruct", "embed_model": "nomic-embed-text",
            "update_repo": "ziggy-builds/ziggy-pc-agent",
            "ollama_endpoint": "http://localhost:11434",
-           "voice": False, "always_on_top": True, "skin": "alien"}
+           "voice": False, "voice_engine": "auto",
+           "always_on_top": True, "skin": "alien"}
     path = data_dir() / "config.json"
     try:
         cfg.update(json.loads(path.read_text(encoding="utf-8")))
@@ -55,92 +56,230 @@ def _speech_clean(text: str) -> str:
     text = _re.sub(r"[^\w\s.,?!'’\-]", "", text)    # emoji/symbols
     text = text.replace("...", ". ").replace("..", ".")
     text = _re.sub(r"\s+", " ", text).strip()
-    return text[:400]
+    return text[:600]
 
 
-def speak(text: str, female: bool = False) -> None:
-    text = _speech_clean(text)
-    if not text:
-        return
-    """Piper neural voice if installed, else Windows SAPI."""
-    if sys.platform != "win32":
-        return
-    try:
-        from .agent import kokoro_paths, piper_paths
-    except ImportError:
-        from agent import kokoro_paths, piper_paths
-    kpy, kmodel, kvoices = kokoro_paths()
-    if kpy.exists() and kmodel.exists() and kvoices.exists():
-        def _kokoro() -> None:
+_SPEECH_LOCK = threading.Lock()
+
+
+def _play_wav(wav: str) -> None:
+    import winsound
+    winsound.PlaySound(wav, winsound.SND_FILENAME)
+
+
+class _ChatterboxClient:
+    """Resident Chatterbox-Turbo process: model loads once, then each
+    sentence is a JSON line. Any failure -> caller falls back to Kokoro."""
+
+    def __init__(self) -> None:
+        self.proc = None
+        self.lock = threading.Lock()
+        self.dead = False
+
+    def _start(self) -> bool:
+        try:
+            from .agent import chatterbox_paths, data_dir
+        except ImportError:
+            from agent import chatterbox_paths, data_dir
+        py, ref = chatterbox_paths()
+        if not (py.exists() and ref.exists()):
+            return False
+        server = Path(__file__).parent / "chatterbox_server.py"
+        env = dict(os.environ, HF_HOME=str(ref.parent / "hf"))
+        self.proc = subprocess.Popen(
+            [str(py), str(server), str(ref)], stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+            env=env,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        # First line arrives after model load + reference prep (can take
+        # a while on first ever run while weights download).
+        line = self.proc.stdout.readline() if self.proc.stdout else ""
+        ready = json.loads(line) if line.strip() else {}
+        if not ready.get("ready"):
+            raise RuntimeError(ready.get("error", "voice server failed"))
+        return True
+
+    def synth(self, text: str, temperature: float) -> str | None:
+        """Synthesize one sentence; return wav path or None on failure."""
+        import tempfile
+        with self.lock:
+            if self.dead:
+                return None
             try:
-                import os as _os
-                import tempfile
-                import winsound
+                if self.proc is None or self.proc.poll() is not None:
+                    if not self._start():
+                        return None
                 with tempfile.NamedTemporaryFile(
                         suffix=".wav", delete=False) as fh:
                     wav = fh.name
-                helper = Path(__file__).parent / "kokoro_speak.py"
-                result = subprocess.run(
-                    [str(kpy), str(helper), str(kmodel), str(kvoices),
-                     wav], input=text[:400].encode("utf-8"),
-                    timeout=120, capture_output=True,
-                    creationflags=getattr(subprocess,
-                                          "CREATE_NO_WINDOW", 0))
-                if result.returncode != 0 or not _os.path.exists(wav) \
-                        or _os.path.getsize(wav) < 1000:
-                    raise RuntimeError(
-                        result.stderr.decode("utf-8", "ignore")[:300])
-                winsound.PlaySound(wav, winsound.SND_FILENAME)
+                assert self.proc.stdin and self.proc.stdout
+                self.proc.stdin.write(json.dumps(
+                    {"text": text, "out": wav,
+                     "temperature": temperature}) + "\n")
+                self.proc.stdin.flush()
+                reply = json.loads(self.proc.stdout.readline())
+                if reply.get("ok") and os.path.exists(wav) \
+                        and os.path.getsize(wav) > 1000:
+                    return wav
+                raise RuntimeError(reply.get("error", "synth failed"))
             except Exception as exc:
                 try:
                     (data_dir() / "voice.log").write_text(
-                        str(exc), encoding="utf-8")
+                        f"chatterbox: {exc}", encoding="utf-8")
                 except Exception:
                     pass
-                _speak_piper(text, female)
-        threading.Thread(target=_kokoro, daemon=True).start()
+                # One retry with a fresh process next time, then give up
+                # for the session so replies never stall on a dead engine.
+                if self.proc is not None:
+                    try:
+                        self.proc.kill()
+                    except Exception:
+                        pass
+                    self.proc = None
+                    self.dead = True
+                return None
+
+
+_CHATTERBOX = _ChatterboxClient()
+
+
+def _synth_kokoro(text: str) -> str | None:
+    try:
+        from .agent import kokoro_paths
+    except ImportError:
+        from agent import kokoro_paths
+    kpy, kmodel, kvoices = kokoro_paths()
+    if not (kpy.exists() and kmodel.exists() and kvoices.exists()):
+        return None
+    import tempfile
+    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as fh:
+        wav = fh.name
+    helper = Path(__file__).parent / "kokoro_speak.py"
+    result = subprocess.run(
+        [str(kpy), str(helper), str(kmodel), str(kvoices), wav],
+        input=text[:400].encode("utf-8"), timeout=120,
+        capture_output=True,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    if result.returncode != 0 or not os.path.exists(wav) \
+            or os.path.getsize(wav) < 1000:
+        raise RuntimeError(result.stderr.decode("utf-8", "ignore")[:300])
+    return wav
+
+
+def _speak_sentences(sentences: list[str], synth) -> int:
+    """Pipeline: synthesize sentence i+1 while i plays. Returns how many
+    sentences were spoken; caller falls back for the remainder only."""
+    import queue as _queue
+    ready: _queue.Queue = _queue.Queue(maxsize=2)
+    failed: list[bool] = []
+
+    def produce() -> None:
+        for sentence in sentences:
+            try:
+                wav = synth(sentence)
+            except Exception:
+                wav = None
+            if wav is None:
+                failed.append(True)
+                ready.put(None)
+                return
+            ready.put(wav)
+        ready.put(None)
+
+    threading.Thread(target=produce, daemon=True).start()
+    spoke = 0
+    while True:
+        wav = ready.get()
+        if wav is None:
+            break
+        _play_wav(wav)
+        spoke += 1
+    return spoke
+
+
+def speak(text: str, female: bool = False, mood: str = "idle") -> None:
+    """Expressive Chatterbox if installed, else Kokoro -> Piper -> SAPI.
+
+    Sentence-streamed: first sentence starts speaking while the rest
+    synthesize. Engine choice: config voice_engine
+    (auto|chatterbox|kokoro|piper|sapi), set by 'voice engine ...'.
+    """
+    if sys.platform != "win32":
         return
-    _speak_piper(text, female)
+    engine = str(load_config().get("voice_engine", "auto")).lower()
+
+    def work() -> None:
+        with _SPEECH_LOCK:
+            try:
+                from .voice_text import (clean_reply, expressive_text,
+                                         mood_temperature, split_sentences,
+                                         strip_tags)
+            except ImportError:
+                from voice_text import (clean_reply, expressive_text,
+                                        mood_temperature, split_sentences,
+                                        strip_tags)
+            plain = _speech_clean(text)
+            if not plain:
+                return
+            if engine in ("auto", "chatterbox"):
+                expressive = expressive_text(clean_reply(text), mood)
+                sentences = split_sentences(expressive)
+                temp = mood_temperature(mood)
+                if sentences:
+                    done = _speak_sentences(
+                        sentences,
+                        lambda s: _CHATTERBOX.synth(s, temp))
+                    if done >= len(sentences):
+                        return
+                    # Speak only what Chatterbox didn't, never repeat.
+                    plain = " ".join(
+                        strip_tags(s) for s in sentences[done:])
+            if engine in ("auto", "chatterbox", "kokoro"):
+                sentences = split_sentences(plain)
+                if sentences:
+                    done = _speak_sentences(sentences, _synth_kokoro)
+                    if done >= len(sentences):
+                        return
+                    plain = " ".join(sentences[done:])
+            if engine in ("auto", "chatterbox", "kokoro", "piper"):
+                if _speak_piper(plain, female):
+                    return
+            _speak_sapi(plain, female)
+
+    threading.Thread(target=work, daemon=True).start()
 
 
-def _speak_piper(text: str, female: bool = False) -> None:
+def _speak_piper(text: str, female: bool = False) -> bool:
+    """Blocking Piper synthesis+playback. True if it spoke."""
     try:
         from .agent import piper_paths
     except ImportError:
         from agent import piper_paths
     exe, model = piper_paths()
-    if exe.exists() and model.exists():
-        def _piper() -> None:
-            try:
-                import tempfile
-                import winsound
-                clean = text[:400]
-                with tempfile.NamedTemporaryFile(
-                        suffix=".wav", delete=False) as fh:
-                    wav = fh.name
-                result = subprocess.run(
-                    [str(exe), "--model", str(model),
-                     "--output_file", wav],
-                    input=clean.encode("utf-8"), timeout=60,
-                    capture_output=True,
-                    creationflags=getattr(subprocess,
-                                          "CREATE_NO_WINDOW", 0))
-                import os as _os
-                if result.returncode != 0 or not _os.path.exists(wav) \
-                        or _os.path.getsize(wav) < 1000:
-                    raise RuntimeError(
-                        result.stderr.decode("utf-8", "ignore")[:300])
-                winsound.PlaySound(wav, winsound.SND_FILENAME)
-            except Exception as exc:
-                try:
-                    (data_dir() / "voice.log").write_text(
-                        str(exc), encoding="utf-8")
-                except Exception:
-                    pass
-                _speak_sapi(text, female)
-        threading.Thread(target=_piper, daemon=True).start()
-        return
-    _speak_sapi(text, female)
+    if not (exe.exists() and model.exists()):
+        return False
+    try:
+        import tempfile
+        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as fh:
+            wav = fh.name
+        result = subprocess.run(
+            [str(exe), "--model", str(model), "--output_file", wav],
+            input=text[:400].encode("utf-8"), timeout=60,
+            capture_output=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        if result.returncode != 0 or not os.path.exists(wav) \
+                or os.path.getsize(wav) < 1000:
+            raise RuntimeError(
+                result.stderr.decode("utf-8", "ignore")[:300])
+        _play_wav(wav)
+        return True
+    except Exception as exc:
+        try:
+            (data_dir() / "voice.log").write_text(
+                f"piper: {exc}", encoding="utf-8")
+        except Exception:
+            pass
+        return False
 
 
 def _speak_sapi(text: str, female: bool = False) -> None:
@@ -504,7 +643,7 @@ class ZiggyWindow:
         self.mood = mood
         self.mood_until = time.time() + 4.0
         if who == self.name and self.cfg.get("voice"):
-            speak(text, female=(self.name == "Nova"))
+            speak(text, female=(self.name == "Nova"), mood=mood)
 
     def _attach(self) -> None:
         from tkinter import filedialog
@@ -595,7 +734,8 @@ class ZiggyWindow:
                 self.root.bell()
                 self._say(self.name, f"⏰ {action['text']}", mood="happy")
                 if self.cfg.get("voice"):
-                    speak(action["text"], female=(self.name == "Nova"))
+                    speak(action["text"], female=(self.name == "Nova"),
+                          mood="happy")
             timer = threading.Timer(
                 action["seconds"],
                 lambda: self.root.after(0, fire))
@@ -622,7 +762,8 @@ class ZiggyWindow:
             return
         if kind in ("blender_build", "git_clone", "git_commit",
                     "blender_freeform", "self_update", "tool_install",
-                    "render_anim", "create_repo", "github_login", "upgrade_brain", "hunyuan", "install_voice"):
+                    "render_anim", "create_repo", "github_login", "upgrade_brain", "hunyuan", "install_voice",
+                    "install_expressive_voice"):
             self._say(self.name, "Working on it…", mood="think")
             self.mood, self.mood_until = "think", time.time() + 900
 

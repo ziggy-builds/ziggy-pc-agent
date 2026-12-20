@@ -25,7 +25,7 @@ except ImportError:  # direct script use
     from mind import Mind, facet_for
 
 APP_NAME = "ZiggyPC"
-VERSION = "4.8.0"
+VERSION = "4.9.0"
 
 KNOWN_APPS = {
     "notepad": "notepad.exe", "calculator": "calc.exe", "paint": "mspaint.exe",
@@ -1029,14 +1029,53 @@ class Brain:
                          "backup.", mood="think", confirm=True,
                          action={"kind": "upgrade_brain",
                                  "label": "Qwen brain upgrade"})
+        if t in ("install expressive voice", "expressive voice",
+                 "install chatterbox", "real voice", "sound more real",
+                 "more real voice", "emotion voice"):
+            return Reply("Download Chatterbox-Turbo, an expressive voice "
+                         "engine (MIT, Resemble AI) that clones my Kokoro "
+                         "af_nova voice and adds laughs, sighs and real "
+                         "prosody on your GPU? Big download, roughly "
+                         "7 GB with PyTorch and the model, one time. "
+                         "Kokoro stays as my fallback voice.",
+                         mood="happy", confirm=True,
+                         action={"kind": "install_expressive_voice",
+                                 "label": "Install expressive voice"})
         if t in ("install voice", "get a voice", "voice install",
                  "new voice", "piper voice", "give yourself a voice"):
             return Reply("Download my Kokoro neural voice (af_nova, ~350 MB "
                          "total: engine + voice model) and switch to it? "
-                         "Runs fully on your PC, no cloud.",
+                         "Runs fully on your PC, no cloud. For laughs and "
+                         "emotion too, say 'install expressive voice'.",
                          mood="happy", confirm=True,
                          action={"kind": "install_voice",
-                                 "label": "Install Piper voice"})
+                                 "label": "Install Kokoro voice"})
+        m = re.match(r"voice engine (auto|chatterbox|expressive|kokoro|"
+                     r"piper|sapi)$", t)
+        if m:
+            engine = m.group(1)
+            if engine == "expressive":
+                engine = "chatterbox"
+            self.config["voice_engine"] = engine
+            try:
+                cfg_path = data_dir() / "config.json"
+                cfg = {}
+                if cfg_path.exists():
+                    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+                cfg["voice_engine"] = engine
+                cfg_path.parent.mkdir(parents=True, exist_ok=True)
+                cfg_path.write_text(json.dumps(cfg, indent=2),
+                                    encoding="utf-8")
+            except Exception:
+                pass
+            return Reply(f"Voice engine set to {engine}. "
+                         + ("I use the most expressive voice installed, "
+                            "falling back if it hiccups."
+                            if engine == "auto" else
+                            "Restart me if I was mid-sentence."),
+                         mood="happy")
+        if t in ("voice status", "which voice", "voice engine"):
+            return Reply(voice_status(), mood="idle")
         if t in ("gpu info", "my gpu", "gpu status"):
             return Reply(gpu_info(), mood="idle")
         if t in ("disk space", "storage"):
@@ -1296,6 +1335,8 @@ def execute_action(action: dict, memory: Memory) -> Reply | None:
         return upgrade_brain()
     if kind == "install_voice":
         return install_voice()
+    if kind == "install_expressive_voice":
+        return install_expressive_voice()
     if kind == "github_login":
         return github_device_login()
     if kind == "create_repo":
@@ -2127,3 +2168,138 @@ def install_piper_voice() -> Reply:
                      "No cloud, all on your PC.", mood="happy")
     return Reply("Voice files didn't land where expected — tell Ziggy.",
                  mood="think")
+
+
+# ---------------------------------------------------------------------------
+# Chatterbox-Turbo expressive voice (optional, GPU, experimental)
+# Resemble AI, MIT. Clones the Kokoro af_nova voice Cat picked and adds
+# paralinguistic tags ([laugh], [sigh], ...) + natural prosody. Fallback
+# chain in app.speak: chatterbox -> kokoro -> piper -> SAPI.
+# ---------------------------------------------------------------------------
+
+# ~12 s of warm speech for Chatterbox to clone (>5 s required, ~10 s ideal).
+NOVA_REF_TEXT = (
+    "Hi Cat, it's Nova. I live on your PC now, and honestly, I like it "
+    "here. Ask me to build something, search GitHub, or just talk for a "
+    "while. Whatever we make today, we'll make it together.")
+
+
+def chatterbox_paths() -> tuple[Path, Path]:
+    root = data_dir() / "tools" / "chatterbox"
+    return root / "venv" / "Scripts" / "python.exe", root / "nova_ref.wav"
+
+
+def voice_status() -> str:
+    cpy, ref = chatterbox_paths()
+    kpy, kmodel, kvoices = kokoro_paths()
+    pexe, pmodel = piper_paths()
+    lines = [
+        "Voice engines on this PC:",
+        f"- Chatterbox expressive: "
+        f"{'installed' if cpy.exists() and ref.exists() else 'not installed'}"
+        " (say 'install expressive voice')",
+        f"- Kokoro af_nova: "
+        f"{'installed' if kpy.exists() and kmodel.exists() else 'not installed'}"
+        " (say 'install voice')",
+        f"- Piper: {'installed' if pexe.exists() and pmodel.exists() else 'not installed'}",
+        "- Windows SAPI: always available",
+        "Pick one with 'voice engine auto/chatterbox/kokoro/piper'.",
+    ]
+    return "\n".join(lines)
+
+
+def _find_uv(root: Path) -> Path:
+    for candidate in (data_dir() / "tools" / "hunyuan" / "uv.exe",
+                      data_dir() / "tools" / "kokoro" / "uv.exe",
+                      root / "uv.exe"):
+        if candidate.exists():
+            return candidate
+    zip_path = root / "uv.zip"
+    urllib.request.urlretrieve(
+        "https://github.com/astral-sh/uv/releases/latest/"
+        "download/uv-x86_64-pc-windows-msvc.zip", zip_path)
+    with zipfile.ZipFile(zip_path) as zf:
+        zf.extractall(root)
+    return root / "uv.exe"
+
+
+def _make_nova_ref(ref: Path) -> bool:
+    """Record the reference clip with Kokoro af_nova (Nova's own voice)."""
+    kpy, kmodel, kvoices = kokoro_paths()
+    if not (kpy.exists() and kmodel.exists() and kvoices.exists()):
+        install_voice()  # af_nova is the identity we clone; get it first
+    if not (kpy.exists() and kmodel.exists() and kvoices.exists()):
+        return False
+    helper = Path(__file__).parent / "kokoro_speak.py"
+    result = subprocess.run(
+        [str(kpy), str(helper), str(kmodel), str(kvoices), str(ref)],
+        input=NOVA_REF_TEXT.encode("utf-8"), timeout=300,
+        capture_output=True,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    return result.returncode == 0 and ref.exists() and ref.stat().st_size > 10000
+
+
+def install_expressive_voice() -> Reply:
+    """Chatterbox-Turbo in its own venv; downloads only on Cat's confirm."""
+    py, ref = chatterbox_paths()
+    root = ref.parent
+    root.mkdir(parents=True, exist_ok=True)
+    try:
+        if not py.exists():
+            uv = _find_uv(root)
+            # Python 3.11 is what upstream tested; torch 2.6.0 is pinned.
+            subprocess.run([str(uv), "venv", "--python", "3.11",
+                            str(root / "venv")], check=True, timeout=600)
+            # CUDA build first (RTX 2080 SUPER is sm_75, fine on cu126);
+            # plain PyPI wheel as fallback if the CUDA index is unreachable.
+            cuda = subprocess.run(
+                [str(uv), "pip", "install", "--python", str(py),
+                 "torch==2.6.0", "torchaudio==2.6.0",
+                 "--index-url", "https://download.pytorch.org/whl/cu126"],
+                timeout=3600, capture_output=True)
+            if cuda.returncode != 0:
+                subprocess.run(
+                    [str(uv), "pip", "install", "--python", str(py),
+                     "torch==2.6.0", "torchaudio==2.6.0"],
+                    check=True, timeout=3600)
+            subprocess.run(
+                [str(uv), "pip", "install", "--python", str(py),
+                 "chatterbox-tts==0.1.7", "soundfile"],
+                check=True, timeout=3600)
+        if not ref.exists() and not _make_nova_ref(ref):
+            return Reply("Chatterbox downloaded, but I couldn't record my "
+                         "Kokoro reference voice to clone. Say 'install "
+                         "voice' first, then 'install expressive voice' "
+                         "again. Kokoro still speaks meanwhile.",
+                         mood="think")
+        # Warm-up: downloads the ~4 GB model into tools/chatterbox/hf and
+        # proves the engine loads on this GPU before we promise anything.
+        server = Path(__file__).parent / "chatterbox_server.py"
+        env = dict(os.environ, HF_HOME=str(root / "hf"))
+        proc = subprocess.Popen(
+            [str(py), str(server), str(ref)], stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            env=env,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        try:
+            out, _ = proc.communicate(
+                input='{"quit": true}\n', timeout=1800)
+            first = (out or "").strip().splitlines()
+            ready = json.loads(first[0]) if first else {}
+        except Exception:
+            proc.kill()
+            ready = {}
+        if not ready.get("ready"):
+            return Reply("Chatterbox installed but didn't load: "
+                         f"{ready.get('error', 'no response')}. Kokoro "
+                         "stays my voice; tell Ziggy that message.",
+                         mood="think")
+        device = ready.get("device", "cpu")
+    except Exception as exc:
+        return Reply(f"Expressive voice install failed ({exc}). Kokoro "
+                     "still works. Tell Ziggy.", mood="think")
+    return Reply(f"Expressive voice ready on your {device.upper()}: "
+                 "Chatterbox cloned my af_nova voice, so it's still me, "
+                 "just with laughs, sighs and real ups and downs. Voice "
+                 "on and chat with me. First line each restart takes a "
+                 "few seconds while she loads.", mood="happy")

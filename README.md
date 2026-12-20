@@ -116,3 +116,17 @@ Pull the extra local models once (sizes approximate):
 Wake word · screen-aware help (local vision model) · smarter
 coder model routing · semantic memory · desktop-pet mode ·
 game-dev mode wired to the Hatchling project.
+
+## v4.9: expressive voice (Chatterbox-Turbo)
+
+Nova can laugh and sigh now. Say **"install expressive voice"** and,
+after your confirm, she downloads Chatterbox-Turbo (Resemble AI, MIT,
+~7 GB one time with PyTorch + model) into her own venv, records a
+reference clip in her Kokoro `af_nova` voice, and clones *that* — same
+Nova, with paralinguistic tags (`[laugh]`, `[chuckle]`, `[sigh]`…) and
+natural prosody driven by her mood. Speech is sentence-streamed
+(synthesizing the next line while speaking the current one) with a
+fallback chain Chatterbox → Kokoro → Piper → Windows SAPI, so she never
+goes silent if the GPU is busy. `voice status` shows what's installed;
+`voice engine auto|chatterbox|kokoro|piper` picks. Research and
+runner-ups (Orpheus, Dia, CSM, CosyVoice, Fish, F5): `docs/voice-research.md`.
