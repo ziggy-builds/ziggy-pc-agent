@@ -1,6 +1,6 @@
 # Nova PC — GalaxyWrites' AI host, living on your PC
 
-Nova (Cat's AI-generated persona) is the default face; the Skin button swaps back to Ziggy the robot cat. Nova is an AI-generated persona.
+Nova is a female alien now — teal skin, violet almond eyes, crescent pendant — built in Blender from Cat's `blender/alien_avatar.py` generator (`blender/build_alien_nova.py` renders her sprites, idle/talk loops, portrait/full-body, `assets/alien_nova.blend/.glb`). The Skin button cycles Alien Nova -> human Nova -> Ziggy the robot cat. Nova is an AI-generated persona.
 
 A small robot-cat agent with a body built in **Blender**, source kept on
 **GitHub**, running entirely on your Windows PC. No cloud, no account,

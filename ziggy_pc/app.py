@@ -31,7 +31,7 @@ def load_config() -> dict:
            "vision_model": "qwen3-vl:4b-instruct", "embed_model": "nomic-embed-text",
            "update_repo": "ziggy-builds/ziggy-pc-agent",
            "ollama_endpoint": "http://localhost:11434",
-           "voice": False, "always_on_top": True, "skin": "nova"}
+           "voice": False, "always_on_top": True, "skin": "alien"}
     path = data_dir() / "config.json"
     try:
         cfg.update(json.loads(path.read_text(encoding="utf-8")))
@@ -75,14 +75,15 @@ class ZiggyWindow:
         self._previews = []
 
         self.root = tk.Tk()
-        self.root.title("Nova PC" if self.cfg.get('skin') == 'nova' else "Ziggy PC")
+        self.root.title("Ziggy PC" if self.cfg.get('skin') == 'ziggy' else "Nova PC")
         self.root.configure(bg=NAVY)
         self.root.geometry("360x560+40+40")
         self.root.minsize(320, 480)
         self.root.attributes("-topmost", bool(self.cfg["always_on_top"]))
 
         self.skins = {}
-        for skin, prefix in (("ziggy", "avatar"), ("nova", "nova")):
+        for skin, prefix in (("ziggy", "avatar"), ("nova", "nova"),
+                             ("alien", "alien")):
             frames = {}
             for state in ("idle", "blink", "talk", "think", "happy",
                           "sleep"):
@@ -92,25 +93,23 @@ class ZiggyWindow:
                     frames[state] = img.subsample(3, 3)  # 512 -> ~170px
             if frames:
                 self.skins[skin] = frames
+        if (self.cfg.get("skin") == "nova" and "alien" in self.skins
+                and not self.cfg.get("alien_v1")):
+            self.cfg["skin"] = "alien"
+            self.cfg["alien_v1"] = True
+            save_config(self.cfg)
         if self.cfg.get("skin") not in self.skins:
             self.cfg["skin"] = "ziggy" if "ziggy" in self.skins else "nova"
         self.images = self.skins[self.cfg["skin"]]
         import zipfile
-        for pack in ("anim", "anim2d"):
+        for pack in ("anim", "anim2d", "anim_alien"):
             if (ASSETS / f"{pack}.zip").exists() and (
                     not (ASSETS / pack).exists() or
                     (ASSETS / f"{pack}.zip").stat().st_mtime >
                     (ASSETS / pack).stat().st_mtime):
                 with zipfile.ZipFile(ASSETS / f"{pack}.zip") as zf:
                     zf.extractall(ASSETS)
-        self.anim = {}
-        pack = "anim2d" if self.cfg.get("anim2d") else "anim"
-        for state in ("idle", "talk"):
-            frames = [tk.PhotoImage(file=str(f)).subsample(2, 2)
-                      for f in sorted((ASSETS / pack).glob(
-                          f"{state}_*.png"))]
-            if frames:
-                self.anim[state] = frames
+        self._load_anim()
 
         self.canvas = tk.Canvas(self.root, width=360, height=210, bg=NAVY,
                                 highlightthickness=0)
@@ -165,22 +164,34 @@ class ZiggyWindow:
         self._animate()
         self.entry.focus_set()
 
+    def _load_anim(self) -> None:
+        self.anim = {}
+        pack = ("anim_alien" if self.cfg.get("skin") == "alien"
+                else "anim2d" if self.cfg.get("anim2d") else "anim")
+        for state in ("idle", "talk"):
+            frames = [tk.PhotoImage(file=str(f)).subsample(2, 2)
+                      for f in sorted((ASSETS / pack).glob(
+                          f"{state}_*.png"))]
+            if frames:
+                self.anim[state] = frames
+
     @property
     def name(self) -> str:
-        return "Nova" if self.cfg.get("skin") == "nova" else "Ziggy"
+        return "Ziggy" if self.cfg.get("skin") == "ziggy" else "Nova"
 
     def _toggle_skin(self) -> None:
-        self.cfg["skin"] = "ziggy" if self.cfg.get("skin") == "nova" \
-            else "nova"
-        if self.cfg["skin"] not in self.skins:
-            self.cfg["skin"] = "nova" if "nova" in self.skins else "ziggy"
+        order = [k for k in ("alien", "nova", "ziggy") if k in self.skins]
+        cur = self.cfg.get("skin")
+        self.cfg["skin"] = order[(order.index(cur) + 1) % len(order)] \
+            if cur in order else order[0]
         save_config(self.cfg)
         self.images = self.skins[self.cfg["skin"]]
+        self._load_anim()
         self.root.title(f"{self.name} PC")
         if getattr(self, "_chat_model", None):
             self.brain.llm = ollama_llm(
                 self._chat_model, self.cfg["ollama_endpoint"],
-                persona=self.cfg["skin"])
+                persona="ziggy" if self.cfg["skin"] == "ziggy" else "nova")
         self._say(self.name,
                   "Hey Cat — Nova here, GalaxyWrites' AI-generated host, "
                   "now living on your PC. Ask me to build, recall, or "
@@ -201,8 +212,8 @@ class ZiggyWindow:
         self._chat_model, self._code_model = chat_model, code_model
         if chat_model:
             self.brain.llm = ollama_llm(chat_model, endpoint,
-                                        persona=self.cfg.get("skin",
-                                                              "ziggy"))
+                                        persona="ziggy" if self.cfg.get("skin") == "ziggy"
+                                        else "nova")
         if code_model:
             self.brain.llm_code = ollama_llm(code_model, endpoint)
         if embed_model and embed_model.split(":")[0] == \
@@ -518,7 +529,7 @@ class ZiggyWindow:
         state = self.mood if now < self.mood_until else "idle"
         if state == "idle" and int(now * 2) % 9 == 0:
             state = "blink"
-        if self.cfg.get("skin") == "nova" and state in self.anim:
+        if self.cfg.get("skin") in ("nova", "alien") and state in self.anim:
             frames = self.anim[state]
             img = frames[int(now * 10) % len(frames)]
             self.canvas.itemconfigure(self.sprite, image=img)
