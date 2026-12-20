@@ -25,7 +25,7 @@ except ImportError:  # direct script use
     from mind import Mind, facet_for
 
 APP_NAME = "ZiggyPC"
-VERSION = "4.7.0"
+VERSION = "4.7.1"
 
 KNOWN_APPS = {
     "notepad": "notepad.exe", "calculator": "calc.exe", "paint": "mspaint.exe",
@@ -691,9 +691,23 @@ class Brain:
 
         m = re.match(r"(?:blender build|build in blender|make in blender)"
                      r"[: ]+(.+)", t) or \
-            re.match(r"build (.+) in blender$", t)
+            re.match(r"(?:build|make|create|sculpt|model) (.+) "
+                     r"(?:in|with|using) blender$", t) or \
+            re.match(r"(?:build|make|create|sculpt|model) "
+                     r"((?:a |an |the )?(?:3d |3D )?"
+                     r"(?:bust|statue|model|sculpture) .+)", t) or \
+            re.match(r"(?:build|make|create) "
+                     r"((?:a |an )?3d .+)", t) or \
+            re.match(r"use blender (?:and github )?to "
+                     r"(?:build|make|create) (.+)", t)
         if m:
             desc = raw[m.start(1):].strip()
+            if desc.lower() in ("it", "that", "this", "one"):
+                for msg in reversed(self.history):
+                    if msg["role"] == "user" and len(
+                            msg["content"]) > 12:
+                        desc = msg["content"]
+                        break
             if self.llm_code is None:
                 return Reply("Free-form builds need my local brain — "
                              "start Ollama, then ask again.", mood="think")
@@ -945,6 +959,17 @@ class Brain:
                 "per message. Right now I feel "
                 f"{self.mind.mood_label()}.", mood="happy")
 
+        if t in ("start", "go", "do it", "start working", "begin",
+                 "yes start", "just do it") or \
+                t.startswith("start working"):
+            for msg in reversed(self.history):
+                if msg["role"] == "user" and re.search(
+                        r"\b(build|make|create|sculpt|bust|blender)\b",
+                        msg["content"].lower()):
+                    return self.handle(
+                        "build in blender: " + msg["content"])
+            # fall through to chat if nothing pending
+
         # free chat: local LLM if wired, else honest offline fallback
         if self.llm is not None:
             facet = self.mind.interact(raw)
@@ -1008,7 +1033,10 @@ PERSONAS = {
              "it fits. Ask follow-up questions out of genuine "
              "curiosity, not like a customer service survey. React "
              "emotionally to what Cat says before jumping to "
-             "answers."),
+             "answers. When Cat asks you to build or do something "
+             "you have tools for, say you're on it in one line — "
+             "never ask permission to start, never repeat a "
+             "previous reply."),
 }
 
 
