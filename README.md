@@ -480,3 +480,25 @@ web fetch, GitHub, Blender, Look-button eyes), and a
 false-incapability guard rewrites "no internet/camera"
 sentences in any reply — narrowly, so real limits ("can't
 access your bank online") survive untouched.
+
+### v5.3.9: Blender operator crash fix
+
+A build died on Blender 5.3 with `AttributeError: Calling
+operator "bpy.ops.object.shade_wire" error, could not be
+found` — that operator does not exist in Blender 4.x/5.x —
+and self-heal reported only 1 attempt: the coder produced no
+valid fix, the loop broke, and the reason note was dropped
+from the failure reply. Now: preflight rewrites banned /
+hallucinated operators (object.shade_wire/shade_smooth/
+shade_flat, mesh.shade_smooth/shade_flat, mesh.
+merge_by_distance, mesh.triangulate, object.curve_add/
+surface_add, all of bpy.ops.material.*) to context-free
+equivalents (shade_object/shade_wireframe polygon helpers) or
+drops them, wraps optional context-sensitive operators
+(transform/view3d/uv/sculpt/pose) in the injected safe_op()
+guard, and the coder prompt bans the dead operators outright.
+Self-heal always uses both attempts: a coder failure
+(timeout/empty/invalid/identical script) records its reason,
+accumulates banned symbols from each traceback ("operator X
+does not exist, do not use it") into the next prompt, and
+every attempt's reason lands in the final reply.

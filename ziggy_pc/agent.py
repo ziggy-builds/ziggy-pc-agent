@@ -42,7 +42,7 @@ except ImportError:  # direct script use
     from status import STATUS
 
 APP_NAME = "ZiggyPC"
-VERSION = "5.3.8"
+VERSION = "5.3.9"
 
 KNOWN_APPS = {
     "notepad": "notepad.exe", "calculator": "calc.exe", "paint": "mspaint.exe",
@@ -4445,7 +4445,98 @@ def principled(material):
         if node.type == 'BSDF_PRINCIPLED':
             return node
     return None
+
+
+def safe_op(fn, *args, **kwargs):
+    """Run an optional bpy operator; a missing operator or a
+    wrong-context poll failure is a quiet no-op, never a crash.
+    Wrap cosmetic/optional ops: safe_op(bpy.ops.object.shade_smooth)
+    — note the missing parentheses, pass the operator itself."""
+    try:
+        return fn(*args, **kwargs)
+    except (AttributeError, RuntimeError, TypeError):
+        return None
+
+
+def shade_object(obj, smooth=True):
+    """Smooth/flat shading via mesh polygons — no operator, no
+    active-object context to get wrong. Quiet no-op for
+    non-mesh objects."""
+    mesh = getattr(obj, "data", None)
+    polygons = getattr(mesh, "polygons", None)
+    if polygons is None:
+        return False
+    for polygon in polygons:
+        polygon.use_smooth = smooth
+    return True
+
+
+def shade_wireframe(obj):
+    """Wireframe display for an object (Blender 4.x/5.x has
+    no shade-wire operator)."""
+    if obj is None:
+        return False
+    try:
+        obj.display_type = 'WIRE'
+    except (AttributeError, TypeError):
+        return False
+    return True
 '''
+
+
+# Operators coder models hallucinate or that Blender removed /
+# renamed (audited against Blender 4.5 dir(bpy.ops.*) 2026-12-20;
+# hasattr() lies for bpy.ops, dir() is the truth). Cat's crash:
+# bpy.ops.object.shade_wire AttributeError on Blender 5.3.
+# Preflight rewrites each call to a context-free equivalent or
+# drops it safely; the coder prompt bans them outright.
+# (pattern, replacement, note) — replacement is a format string
+# using {indent} for statement-level rewrites.
+BANNED_BLENDER_OPS = [
+    (r"bpy\.ops\.object\.shade_wire\s*\([^)]*\)",
+     "shade_wireframe(bpy.context.active_object)",
+     "bpy.ops.object.shade_wire does not exist -> "
+     "shade_wireframe(active_object)"),
+    (r"bpy\.ops\.object\.shade_smooth(?:_by_angle)?\s*\([^)]*\)",
+     "shade_object(bpy.context.active_object, True)",
+     "object shade_smooth -> shade_object(active, True)"),
+    (r"bpy\.ops\.object\.shade_auto_smooth\s*\([^)]*\)",
+     "shade_object(bpy.context.active_object, True)",
+     "object shade_auto_smooth -> shade_object(active, True)"),
+    (r"bpy\.ops\.object\.shade_flat\s*\([^)]*\)",
+     "shade_object(bpy.context.active_object, False)",
+     "object shade_flat -> shade_object(active, False)"),
+    (r"bpy\.ops\.mesh\.shade_smooth\s*\([^)]*\)",
+     "shade_object(bpy.context.active_object, True)",
+     "mesh.shade_smooth does not exist -> "
+     "shade_object(active, True)"),
+    (r"bpy\.ops\.mesh\.shade_flat\s*\([^)]*\)",
+     "shade_object(bpy.context.active_object, False)",
+     "mesh.shade_flat does not exist -> "
+     "shade_object(active, False)"),
+    (r"bpy\.ops\.mesh\.merge_by_distance\s*\(",
+     "bpy.ops.mesh.remove_doubles(",
+     "mesh.merge_by_distance -> mesh.remove_doubles"),
+    (r"bpy\.ops\.mesh\.triangulate\s*\(",
+     "bpy.ops.mesh.quads_convert_to_tris(",
+     "mesh.triangulate does not exist -> "
+     "mesh.quads_convert_to_tris"),
+    (r"bpy\.ops\.object\.(?:curve_add|surface_add|"
+     r"pointcloud_add|add_named_collection)\s*\([^)]*\)",
+     "None",
+     "removed object *_add operator dropped"),
+    (r"bpy\.ops\.material\.\w+\s*\([^)]*\)",
+     "None",
+     "bpy.ops.material.* does not exist; dropped "
+     "(use bpy.data.materials)"),
+]
+
+# Optional/cosmetic operators that exist but die on poll/context
+# in background mode (wrong mode, no active mesh, no viewport).
+# Statement-level calls get wrapped in safe_op(lambda: ...) so a
+# context failure degrades instead of killing the build.
+OPTIONAL_OP_CATEGORIES = (
+    "transform", "view3d", "uv", "sculpt", "pose")
 
 
 def preflight_blender_script(code: str) -> tuple[str, list[str]]:
@@ -4453,10 +4544,31 @@ def preflight_blender_script(code: str) -> tuple[str, list[str]]:
     auto-patch the simple renames. Returns (patched code, notes).
 
     Covers inputs['Old'] / inputs["Old"] / inputs.get('Old') for
-    every Principled input renamed in Blender 4.0+, then injects
-    the guarded set_input()/principled() helpers so anything the
-    regex missed degrades instead of crashing the build."""
+    every Principled input renamed in Blender 4.0+, banned /
+    hallucinated operators (shade_wire and friends — see
+    BANNED_BLENDER_OPS), and wraps optional context-sensitive
+    operators in safe_op(). Then injects the guarded helpers
+    (set_input/principled/safe_op/shade_object/shade_wireframe)
+    so anything the regex missed degrades instead of crashing
+    the build."""
     notes: list[str] = []
+    for pattern, replacement, note in BANNED_BLENDER_OPS:
+        code, count = re.subn(pattern, replacement, code)
+        if count:
+            notes.append(f"{note} ({count}x)")
+    # Wrap statement-level optional ops: "    bpy.ops.uv.unwrap()"
+    # -> "    safe_op(lambda: bpy.ops.uv.unwrap())". Only whole
+    # statements, so assignments/returns keep their semantics.
+    optional = re.compile(
+        r"^([ \t]*)(bpy\.ops\.(?:"
+        + "|".join(OPTIONAL_OP_CATEGORIES)
+        + r")\.\w+\s*\(.*\))[ \t]*$", re.M)
+    code, count = optional.subn(
+        lambda m: f"{m.group(1)}safe_op(lambda: {m.group(2)})",
+        code)
+    if count:
+        notes.append(f"wrapped {count} optional operator "
+                     "call(s) in safe_op()")
     for old, new in RENAMED_PRINCIPLED_INPUTS.items():
         pattern = re.compile(
             r"(\.inputs\s*(?:\[\s*|\.get\(\s*))(['\"])"
@@ -4467,14 +4579,15 @@ def preflight_blender_script(code: str) -> tuple[str, list[str]]:
         if count:
             notes.append(f"renamed input {old!r} -> {new!r} "
                          f"({count}x)")
-    if "def set_input" not in code:
+    if "def safe_op" not in code:
         match = re.search(r"^import bpy[^\n]*\n", code, re.M)
         if match:
             code = (code[:match.end()] + SET_INPUT_HELPER
                     + code[match.end():])
         else:
             code = SET_INPUT_HELPER.lstrip("\n") + "\n" + code
-        notes.append("injected set_input()/principled() helpers")
+        notes.append("injected set_input()/principled()/safe_op()/"
+                     "shade_object() helpers")
     return code, notes
 
 
@@ -4503,7 +4616,22 @@ BLENDER_CODE_SYSTEM = (
     "(missing sockets are a no-op) and principled(material) returns "
     "the Principled node by type — use those for every material "
     "setting, e.g. bsdf = principled(mat); "
-    "set_input(bsdf, 'Subsurface Weight', 0.5).")
+    "set_input(bsdf, 'Subsurface Weight', 0.5). "
+    "OPERATORS — these DO NOT EXIST in Blender 4.x/5.x and crash "
+    "with AttributeError, never call them: "
+    "bpy.ops.object.shade_wire, bpy.ops.mesh.shade_smooth, "
+    "bpy.ops.mesh.shade_flat, bpy.ops.mesh.merge_by_distance, "
+    "bpy.ops.mesh.triangulate, bpy.ops.object.curve_add, "
+    "bpy.ops.object.surface_add, and ALL of bpy.ops.material.* "
+    "(materials come from bpy.data.materials). For shading use "
+    "the injected helpers: shade_object(obj, True) for smooth, "
+    "shade_object(obj, False) for flat, shade_wireframe(obj) "
+    "for wireframe display — do not use shade_smooth/shade_flat "
+    "operators at all, they depend on active-object context. "
+    "Any other optional/cosmetic operator (transform, uv, "
+    "view3d) must be wrapped: safe_op(bpy.ops.uv.unwrap) — pass "
+    "the operator itself, no parentheses, so a missing operator "
+    "or wrong context is a no-op instead of a crash.")
 
 
 def choose_model(models: list[str], kind: str, cfg: dict) -> str | None:
@@ -4562,16 +4690,58 @@ def vision_ask(image_path: str, question: str, model: str = "moondream",
     return (data.get("message") or {}).get("content") or "(no answer)"
 
 
-def _blender_self_heal(code_text: str, log: str,
-                       brain) -> str | None:
+def _banned_symbols_from_log(log: str) -> list[str]:
+    """Symbols a crash proved do not exist: operators from
+    AttributeError lines and Principled inputs from KeyErrors.
+    Fed back to the coder as an accumulating do-not-use list so
+    a heal attempt cannot re-emit the thing that just crashed
+    (Cat 2026-12-20: shade_wire)."""
+    found: list[str] = []
+    for match in re.finditer(
+            r'operator\s+"(bpy\.ops\.[\w.]+)"', log):
+        if match.group(1) not in found:
+            found.append(match.group(1))
+    for match in re.finditer(
+            r"(bpy\.ops\.[\w.]+).*?(?:AttributeError|"
+            r"could not be found|has no attribute)", log):
+        if match.group(1) not in found:
+            found.append(match.group(1))
+    for match in re.finditer(
+            r'KeyError:.*key\s+"([^"]+)"\s+not found', log):
+        symbol = f"inputs[{match.group(1)!r}]"
+        if symbol not in found:
+            found.append(symbol)
+    return found
+
+
+def _blender_self_heal(code_text: str, log: str, brain,
+                       banned: list[str] | None = None,
+                       prior_failure: str = "",
+                       ) -> tuple[str | None, str]:
     """Feed a failed build's traceback + script back to the coder
-    and return a corrected script, or None if it can't produce a
-    valid one. The fix is preflight-patched and safety-checked
-    exactly like a fresh generation — self-heal never bypasses
-    the guards."""
+    and return (corrected script, "") or (None, reason). The
+    reason is surfaced to Cat — a heal that silently produced
+    nothing is how v5.3.8 reported 'after 1 self-heal attempt'
+    with no explanation. The fix is preflight-patched and
+    safety-checked exactly like a fresh generation."""
     if brain is None or getattr(brain, "llm_code", None) is None:
-        return None
+        return None, "no coder model available"
     traceback_tail = "\n".join(log.splitlines()[-30:])
+    banned_block = ""
+    if banned:
+        banned_block = (
+            "\n\nBANNED — these do NOT exist in Blender 5.3 "
+            "and already crashed this build; do not use them "
+            "anywhere in your reply: " + ", ".join(banned) + ". "
+            "For shading use shade_object(obj, True/False) / "
+            "shade_wireframe(obj); wrap optional operators in "
+            "safe_op(...).")
+    prior_block = ""
+    if prior_failure:
+        prior_block = (
+            f"\n\nYour previous fix attempt failed: "
+            f"{prior_failure}. Return a complete, valid script "
+            "this time — ONLY a python code block.")
     prompt = (
         "This Blender 5.3 script crashed. Fix ONLY what the "
         "traceback indicts, keep the scene otherwise identical, "
@@ -4580,7 +4750,8 @@ def _blender_self_heal(code_text: str, log: str,
         "IOR Level', 'Transmission Weight', 'Coat Weight', "
         "'Sheen Weight', 'Emission Color') and use the injected "
         "set_input()/principled() helpers instead of indexing "
-        "inputs/nodes by name.\n\nTraceback (tail):\n"
+        "inputs/nodes by name."
+        f"{banned_block}{prior_block}\n\nTraceback (tail):\n"
         f"{traceback_tail}\n\nScript:\n{code_text}")
     try:
         generated = brain.llm_code(prompt,
@@ -4588,21 +4759,28 @@ def _blender_self_heal(code_text: str, log: str,
     except TypeError:
         try:
             generated = brain.llm_code(prompt)
-        except Exception:
-            return None
-    except Exception:
-        return None
-    if not generated:
-        return None
+        except Exception as exc:
+            return None, f"coder error: {exc}"
+    except Exception as exc:
+        return None, f"coder error: {exc}"
+    if not generated or not str(generated).strip():
+        return None, "coder returned an empty reply"
     code = prepare_blender_script(extract_code_block(generated))
-    if validate_blender_script(code):
-        return None
+    problems = validate_blender_script(code)
+    if problems:
+        return None, ("coder fix blocked by safety check: "
+                      + "; ".join(problems))
     try:
         compile(code, "<blender>", "exec")
-    except SyntaxError:
-        return None
-    return code
-
+    except SyntaxError as exc:
+        return None, f"coder fix had a syntax error: {exc}"
+    if banned:
+        reused = [b for b in banned
+                  if b.startswith("bpy.ops.") and b in code]
+        if reused:
+            return None, ("coder re-used banned operator(s): "
+                          + ", ".join(reused))
+    return code, ""
 
 def blender_build_script(script: Path, label: str,
                          spec: dict | None = None,
@@ -4658,26 +4836,50 @@ def blender_build_script(script: Path, label: str,
     heal_attempt = 0
     can_heal = brain is not None and \
         getattr(brain, "llm_code", None) is not None
+    banned: list[str] = []
+    prior_failure = ""
     while can_heal and (code != 0 or not preview.exists()) \
             and heal_attempt < 2:
         heal_attempt += 1
+        for symbol in _banned_symbols_from_log(log):
+            if symbol not in banned:
+                banned.append(symbol)
         with STATUS.task(
                 "building",
                 f"{label} (fix attempt {heal_attempt})"):
             STATUS.heartbeat(
                 f"coder fixing crash {heal_attempt}/2")
-            fixed = _blender_self_heal(code_text, log, brain)
+            fixed, reason = _blender_self_heal(
+                code_text, log, brain, banned=banned,
+                prior_failure=prior_failure)
             if not fixed:
+                # Do NOT break: v5.3.8 broke here, so one coder
+                # failure (timeout/empty/invalid) ended healing
+                # after a single attempt and the reason note was
+                # dropped from the failure reply. Record why and
+                # use the second attempt.
+                prior_failure = reason
+                notes.append(
+                    f"Self-heal attempt {heal_attempt}: {reason}.")
+                continue
+            if fixed.strip() == code_text.strip():
+                prior_failure = ("coder returned the identical "
+                                 "script")
                 notes.append(
                     f"Self-heal attempt {heal_attempt}: coder "
-                    "couldn't produce a valid fix.")
-                break
+                    "returned the identical script.")
+                continue
             code_text = fixed
             STATUS.heartbeat(
                 f"rebuilding, fix attempt {heal_attempt}")
             out, code, log = run_once(
                 code_text, f"heal{heal_attempt}")
             preview = out / "preview.png"
+            if code != 0 or not preview.exists():
+                prior_failure = (
+                    "rebuilt script crashed again: "
+                    + (log.splitlines()[-1] if log.splitlines()
+                       else "no preview rendered"))
         if code == 0 and preview.exists():
             notes.append(
                 f"First build crashed; self-heal fix attempt "
@@ -4691,10 +4893,15 @@ def blender_build_script(script: Path, label: str,
         healed = (f" (after {heal_attempt} self-heal "
                   f"attempt{'s' if heal_attempt != 1 else ''})"
                   if heal_attempt else "")
-        return Reply(f"Blender build failed{healed}. "
-                     "Last lines:\n"
-                     + "\n".join(log.splitlines()[-6:]),
-                     mood="think")
+        text = (f"Blender build failed{healed}. "
+                "Last lines:\n"
+                + "\n".join(log.splitlines()[-6:]))
+        if notes:
+            # Preflight + per-attempt heal reasons — never drop
+            # them; Cat relayed a bare failure in v5.3.8 because
+            # this reply discarded the notes.
+            text += "\n" + "\n".join(notes)
+        return Reply(text, mood="think")
     # Self-check vs blueprint spec + one fix iteration.
     if spec:
         check = _blueprint_self_check(preview, spec, brain)
