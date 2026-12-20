@@ -42,15 +42,28 @@ def clean_reply(text: str) -> str:
 
 
 def strip_tags(text: str) -> str:
-    """Remove paralinguistic tags for engines that would read them aloud."""
-    return re.sub(r"\s+", " ", _TAG_RE.sub("", text)).strip()
+    """Remove paralinguistic tags for engines that would read them aloud.
+
+    Also drops written cues (*sigh*, *laughs*) that clean_reply keeps
+    for the expressive path: Qwen3-TTS Base and Kokoro have no tag
+    control, so the cue must not be spoken as a word either.
+    Spelled-out laughter (hahaha) stays — those engines can perform
+    or at least read it as written."""
+    text = _TAG_RE.sub("", text)
+    text = re.sub(r"\*(?:sighs?|laughs?|chuckles?|gasps?|yawns?)\*",
+                  "", text, flags=re.I)
+    return re.sub(r"\s+", " ", text).strip()
 
 
-def split_sentences(text: str, limit: int = 280) -> list[str]:
+def split_sentences(text: str, limit: int = 280,
+                    first_limit: int = 140) -> list[str]:
     """Split a reply into speakable chunks for sentence streaming.
 
     First chunk is kept short so speech starts fast; later chunks can be
     longer. Tags stay attached to the sentence they were inserted into.
+    Slower engines pass a smaller first_limit (Qwen3-TTS: ~60 chars,
+    because it has no true streaming and can synthesize slower than
+    real time, so the first words must be cheap).
     """
     text = re.sub(r"\s+", " ", text).strip()
     if not text:
@@ -61,16 +74,19 @@ def split_sentences(text: str, limit: int = 280) -> list[str]:
     for part in parts:
         if not part:
             continue
-        cap = 140 if not chunks else limit
+        cap = first_limit if not chunks else limit
         if buf and len(buf) + 1 + len(part) > cap:
             chunks.append(buf)
             buf = part
         else:
             buf = f"{buf} {part}".strip()
-        while len(buf) > limit:  # one huge sentence: cut at a comma/space
-            cut = buf.rfind(", ", 0, limit)
-            if cut < limit // 2:
-                cut = buf.rfind(" ", 0, limit)
+        while len(buf) > (first_limit if not chunks else limit):
+            # One huge sentence: cut at a comma/space within the cap
+            # for the chunk being built (first chunk gets first_limit).
+            cap = first_limit if not chunks else limit
+            cut = buf.rfind(", ", 0, cap)
+            if cut < cap // 2:
+                cut = buf.rfind(" ", 0, cap)
             if cut <= 0:
                 break
             chunks.append(buf[:cut + 1].strip())

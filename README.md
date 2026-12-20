@@ -210,3 +210,22 @@ environment, and honest delivery reporting with a re-check after
 each action. Missing/unhealthy/thin-tree cases fall back to the
 👁 Look button and "open <app>". Full detail:
 `docs/desktop-hands.md`.
+
+### v4.11.0: Qwen3-TTS voice — second expressive engine, opt-in
+
+Say **"install qwen voice"** and, after your confirm, Nova downloads
+Qwen3-TTS 1.7B-Base (Apache-2.0, roughly 5–7.5 GB one time including
+PyTorch; 4.54 GB model) into its own venv and clones her Kokoro
+`af_nova` voice from a longer, more varied reference clip. Then
+**"voice engine qwen"** tries it: fallback runs qwen → chatterbox →
+kokoro → piper → SAPI, never repeating a sentence. Honest limits up
+front: Qwen uses ~5.6 GB of GPU memory, so it and Chatterbox rest
+each other (they can't both live on the 8 GB card next to Ollama),
+the official package has no true streaming, and synthesis may run
+slower than real time — replies can pause between sentences despite
+a short first chunk. Base also has no `[laugh]`/`[sigh]` tags; those
+are stripped and punctuation carries the expression. `voice engine
+auto` stays Chatterbox-first and never loads Qwen until Cat's
+verdict; `voice status` shows both engines' state and last errors.
+Re-running "install qwen voice" repairs. Full detail:
+`docs/qwen-voice.md`.

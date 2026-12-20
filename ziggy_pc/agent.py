@@ -28,7 +28,7 @@ except ImportError:  # direct script use
     import desktop_control as dc
 
 APP_NAME = "ZiggyPC"
-VERSION = "4.10.0"
+VERSION = "4.11.0"
 
 KNOWN_APPS = {
     "notepad": "notepad.exe", "calculator": "calc.exe", "paint": "mspaint.exe",
@@ -1701,6 +1701,25 @@ class Brain:
                          "backup.", mood="think", confirm=True,
                          action={"kind": "upgrade_brain",
                                  "label": "Qwen brain upgrade"})
+        if t in ("install qwen voice", "qwen voice", "install qwen tts",
+                 "qwen tts", "install qwen3 voice", "qwen3 voice",
+                 "install qwen3 tts"):
+            return Reply("Download Qwen3-TTS 1.7B-Base (Apache-2.0), "
+                         "a second expressive engine that clones my "
+                         "Kokoro af_nova voice from a longer reference "
+                         "clip? Roughly 5-7.5 GB one time (4.54 GB "
+                         "model + PyTorch + packages, less if the uv "
+                         "cache already has them). Honest warning: it "
+                         "uses about 5.6 GB of GPU memory, so it can't "
+                         "run at the same time as Chatterbox, and the "
+                         "official package has no true streaming — on "
+                         "your card it may synthesize slower than real "
+                         "time, so replies can pause between sentences. "
+                         "Auto stays Chatterbox-first until you say "
+                         "'voice engine qwen' and judge it yourself.",
+                         mood="happy", confirm=True,
+                         action={"kind": "install_qwen_voice",
+                                 "label": "Install Qwen voice"})
         if t in ("install expressive voice", "expressive voice",
                  "install chatterbox", "real voice", "sound more real",
                  "more real voice", "emotion voice"):
@@ -1722,8 +1741,8 @@ class Brain:
                          mood="happy", confirm=True,
                          action={"kind": "install_voice",
                                  "label": "Install Kokoro voice"})
-        m = re.match(r"voice engine (auto|chatterbox|expressive|kokoro|"
-                     r"piper|sapi)$", t)
+        m = re.match(r"voice engine (auto|qwen|chatterbox|expressive|"
+                     r"kokoro|piper|sapi)$", t)
         if m:
             engine = m.group(1)
             if engine == "expressive":
@@ -1740,11 +1759,20 @@ class Brain:
                                     encoding="utf-8")
             except Exception:
                 pass
+            notes = {
+                "auto": "Chatterbox first, then Kokoro. Qwen only "
+                        "runs when you pick it, until you've judged it.",
+                "qwen": "Qwen3-TTS clones my af_nova voice. "
+                        "Chatterbox rests while Qwen runs (GPU room), "
+                        "and if Qwen hiccups I fall back to "
+                        "Chatterbox, then Kokoro. It may pause "
+                        "between sentences — slower than real time "
+                        "is possible on your card.",
+            }
             return Reply(f"Voice engine set to {engine}. "
-                         + ("I use the most expressive voice installed, "
-                            "falling back if it hiccups."
-                            if engine == "auto" else
-                            "Restart me if I was mid-sentence."),
+                         + notes.get(engine,
+                                     "Restart me if I was "
+                                     "mid-sentence."),
                          mood="happy")
         if t in ("voice status", "which voice", "voice engine"):
             return Reply(voice_status(), mood="idle")
@@ -1890,7 +1918,9 @@ PERSONAS = {
              "previous reply. YOUR OWN STACK, know it cold: your "
              "brain is a local qwen model via Ollama on Cat's PC; "
              "your voice is Kokoro af_nova with Chatterbox-Turbo "
-             "for expressive laughs/sighs; you have drives, "
+             "for expressive laughs/sighs, plus optional Qwen3-TTS "
+             "cloning af_nova when Cat picks 'voice engine qwen' "
+             "(say 'install qwen voice' first); you have drives, "
              "Builder/Promo/Companion facets, a journal and "
              "semantic memory; you build live in Blender, see "
              "Cat's screen with the Look button, and use GitHub "
@@ -2092,6 +2122,8 @@ def execute_action(action: dict, memory: Memory,
         return install_voice()
     if kind == "install_expressive_voice":
         return install_expressive_voice()
+    if kind == "install_qwen_voice":
+        return install_qwen_voice()
     if kind == "github_login":
         return github_device_login()
     if kind == "create_repo":
@@ -2926,10 +2958,12 @@ def install_piper_voice() -> Reply:
 
 
 # ---------------------------------------------------------------------------
-# Chatterbox-Turbo expressive voice (optional, GPU, experimental)
-# Resemble AI, MIT. Clones the Kokoro af_nova voice Cat picked and adds
-# paralinguistic tags ([laugh], [sigh], ...) + natural prosody. Fallback
-# chain in app.speak: chatterbox -> kokoro -> piper -> SAPI.
+# Expressive GPU voices (optional, experimental): Chatterbox-Turbo and
+# Qwen3-TTS. Both clone the Kokoro af_nova voice Cat picked. They are
+# mutually exclusive residents on the 8 GB card (Chatterbox ~3-4 GB
+# VRAM, Qwen ~5.6 GB, Ollama also wants room): app.py stops one when
+# starting the other. Fallback chains in app._voice_chain; auto stays
+# Chatterbox-first and never loads Qwen until Cat picks it explicitly.
 # ---------------------------------------------------------------------------
 
 # ~12 s of warm speech for Chatterbox to clone (>5 s required, ~10 s ideal).
@@ -2938,48 +2972,102 @@ NOVA_REF_TEXT = (
     "here. Ask me to build something, search GitHub, or just talk for a "
     "while. Whatever we make today, we'll make it together.")
 
+# Qwen clone prompt: longer (~25-30 s) and more varied — questions,
+# exclamation-free warmth, commas and full stops — so the in-context
+# clone hears more of af_nova's range. The transcript must match the
+# clip exactly; install writes it beside the wav.
+QWEN_REF_TEXT = (
+    "Hi Cat, it's Nova. I live on your PC now, and honestly? I like "
+    "it here. Ask me to build something, search GitHub, or just talk "
+    "for a while. Some days we make games, some days we chase a "
+    "tricky bug until it finally gives up. Whatever we make today, "
+    "we'll make it together, one small step at a time. And if it "
+    "breaks, don't worry. We'll laugh, fix it, and keep going.")
+
+QWEN_TTS_MODEL = "Qwen/Qwen3-TTS-12Hz-1.7B-Base"
+# Pinned: qwen-tts 0.1.1 is the researched official package; its
+# transformers/accelerate deps are pinned too so a repair re-run
+# can't drift into an untested combo. The package also drags in
+# gradio/sox baggage we never use — the isolated venv contains it.
+QWEN_PACKAGES = ["qwen-tts==0.1.1", "transformers==4.57.3",
+                 "accelerate==1.12.0", "soundfile"]
+
 
 def chatterbox_paths() -> tuple[Path, Path]:
     root = data_dir() / "tools" / "chatterbox"
     return root / "venv" / "Scripts" / "python.exe", root / "nova_ref.wav"
 
 
+def qwen_paths() -> tuple[Path, Path, Path]:
+    """(venv python, reference wav, exact reference transcript)."""
+    root = data_dir() / "tools" / "qwen-tts"
+    return (root / "venv" / "Scripts" / "python.exe",
+            root / "nova_ref_long.wav", root / "nova_ref_long.txt")
+
+
+def _interesting_log_tail(path: Path, label: str) -> str | None:
+    try:
+        tail = path.read_text(
+            encoding="utf-8", errors="ignore").strip().splitlines()
+    except Exception:
+        return None
+    interesting = [ln.strip() for ln in tail[-60:]
+                   if any(w in ln.lower() for w in
+                          ("error", "traceback", "exception",
+                           "failed", "cuda", "memory", "perth",
+                           "pkg_resources", "qwen", "file \""))]
+    if not interesting:
+        return None
+    return f"{label} log tail: " + " | ".join(interesting[-6:])[:900]
+
+
 def voice_status() -> str:
     cpy, ref = chatterbox_paths()
+    qpy, qref, qtxt = qwen_paths()
     kpy, kmodel, kvoices = kokoro_paths()
     pexe, pmodel = piper_paths()
+    selected = "auto"
+    try:
+        cfg = json.loads((data_dir() / "config.json").read_text(
+            encoding="utf-8"))
+        selected = str(cfg.get("voice_engine", "auto")).lower()
+    except Exception:
+        pass
+    qwen_installed = qpy.exists() and qref.exists() and qtxt.exists()
     lines = [
         "Voice engines on this PC:",
+        f"- Selected: {selected}"
+        + (" (Chatterbox first; Qwen only when picked)"
+           if selected == "auto" else ""),
         f"- Chatterbox expressive: "
         f"{'installed' if cpy.exists() and ref.exists() else 'not installed'}"
         " (say 'install expressive voice')",
+        f"- Qwen3-TTS clone: "
+        f"{'installed' if qwen_installed else 'not installed'}"
+        " (say 'install qwen voice', then 'voice engine qwen' to "
+        "try it; it rests Chatterbox while it runs and may be "
+        "slower than real time)",
         f"- Kokoro af_nova: "
         f"{'installed' if kpy.exists() and kmodel.exists() else 'not installed'}"
         " (say 'install voice')",
         f"- Piper: {'installed' if pexe.exists() and pmodel.exists() else 'not installed'}",
         "- Windows SAPI: always available",
-        "Pick one with 'voice engine auto/chatterbox/kokoro/piper'.",
+        "Pick one with 'voice engine auto/qwen/chatterbox/kokoro/piper'.",
     ]
-    try:
-        last = (data_dir() / "voice.log").read_text(
-            encoding="utf-8", errors="ignore").strip()
-        if last:
-            lines.append(f"Last voice error: {last[:300]}")
-    except Exception:
-        pass
-    try:
-        tail = (data_dir() / "voice_server.log").read_text(
-            encoding="utf-8", errors="ignore").strip().splitlines()
-        interesting = [ln.strip() for ln in tail[-60:]
-                       if any(w in ln.lower() for w in
-                              ("error", "traceback", "exception",
-                               "failed", "cuda", "memory", "perth",
-                               "pkg_resources", "file \""))]
-        if interesting:
-            lines.append("Chatterbox log tail: "
-                         + " | ".join(interesting[-6:])[:900])
-    except Exception:
-        pass
+    for label, name in (("Last voice error", "voice.log"),
+                        ("Last Qwen error", "qwen_voice.log")):
+        try:
+            last = (data_dir() / name).read_text(
+                encoding="utf-8", errors="ignore").strip()
+            if last:
+                lines.append(f"{label}: {last[:300]}")
+        except Exception:
+            pass
+    for label, name in (("Chatterbox", "voice_server.log"),
+                        ("Qwen", "qwen_server.log")):
+        tail = _interesting_log_tail(data_dir() / name, label)
+        if tail:
+            lines.append(tail)
     return "\n".join(lines)
 
 
@@ -2998,20 +3086,160 @@ def _find_uv(root: Path) -> Path:
     return root / "uv.exe"
 
 
-def _make_nova_ref(ref: Path) -> bool:
-    """Record the reference clip with Kokoro af_nova (Nova's own voice)."""
+def _make_nova_ref(ref: Path, text: str = NOVA_REF_TEXT) -> bool:
+    """Record a reference clip with Kokoro af_nova (Nova's own voice)."""
     kpy, kmodel, kvoices = kokoro_paths()
     if not (kpy.exists() and kmodel.exists() and kvoices.exists()):
         install_voice()  # af_nova is the identity we clone; get it first
     if not (kpy.exists() and kmodel.exists() and kvoices.exists()):
         return False
+    ref.parent.mkdir(parents=True, exist_ok=True)
     helper = Path(__file__).parent / "kokoro_speak.py"
     result = subprocess.run(
         [str(kpy), str(helper), str(kmodel), str(kvoices), str(ref)],
-        input=NOVA_REF_TEXT.encode("utf-8"), timeout=300,
+        input=text.encode("utf-8"), timeout=300,
         capture_output=True,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     return result.returncode == 0 and ref.exists() and ref.stat().st_size > 10000
+
+
+def _make_qwen_ref() -> bool:
+    """Long varied af_nova reference + exact transcript for Qwen.
+
+    Falls back to reusing the shorter Chatterbox nova_ref.wav (with
+    its exact transcript) if the long clip can't be recorded, so a
+    Kokoro hiccup doesn't block the whole engine. A repair re-run
+    retries the long clip and only replaces a working short pair
+    once the long one exists."""
+    _py, ref, txt = qwen_paths()
+    ref.parent.mkdir(parents=True, exist_ok=True)
+    have_pair = (ref.exists() and ref.stat().st_size > 10000
+                 and txt.exists() and txt.read_text(
+                     encoding="utf-8", errors="ignore").strip())
+    if have_pair and txt.read_text(encoding="utf-8").strip() \
+            == QWEN_REF_TEXT:
+        return True
+    tmp = ref.with_name("nova_ref_long.tmp.wav")
+    if _make_nova_ref(tmp, QWEN_REF_TEXT):
+        tmp.replace(ref)
+        txt.write_text(QWEN_REF_TEXT, encoding="utf-8")
+        return True
+    try:
+        tmp.unlink()
+    except Exception:
+        pass
+    if have_pair:
+        return True  # keep the working short reference
+    _cpy, cref = chatterbox_paths()
+    if not cref.exists():
+        _make_nova_ref(cref)
+    if cref.exists() and cref.stat().st_size > 10000:
+        shutil.copyfile(cref, ref)
+        txt.write_text(NOVA_REF_TEXT, encoding="utf-8")
+        return True
+    return False
+
+
+def _venv_importable(py: Path, probe: str) -> bool:
+    """A venv python existing doesn't mean the install finished."""
+    return py.exists() and subprocess.run(
+        [str(py), "-c", probe], capture_output=True, timeout=300,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    ).returncode == 0
+
+
+def _install_gpu_venv(root: Path, py: Path, packages: list[str],
+                      torchaudio: bool = False) -> None:
+    """Own venv (Python 3.11, upstream-tested) + torch 2.6 cu126.
+
+    RTX 2080 SUPER is sm_75, fine on cu126; plain PyPI wheel as
+    fallback if the CUDA index is unreachable. uv's cache makes the
+    second engine's torch install mostly a copy, not a re-download."""
+    uv = _find_uv(root)
+    if not py.exists():
+        subprocess.run([str(uv), "venv", "--python", "3.11",
+                        str(root / "venv")], check=True, timeout=600)
+    torch_pkgs = ["torch==2.6.0"]
+    if torchaudio:
+        torch_pkgs.append("torchaudio==2.6.0")
+    cuda = subprocess.run(
+        [str(uv), "pip", "install", "--python", str(py), *torch_pkgs,
+         "--index-url", "https://download.pytorch.org/whl/cu126"],
+        timeout=3600, capture_output=True)
+    if cuda.returncode != 0:
+        subprocess.run(
+            [str(uv), "pip", "install", "--python", str(py),
+             *torch_pkgs], check=True, timeout=3600)
+    subprocess.run(
+        [str(uv), "pip", "install", "--python", str(py), *packages],
+        check=True, timeout=3600)
+
+
+def _warm_up_voice_server(name: str, py: Path, server_file: str,
+                          args: list[str], root: Path,
+                          server_log: str, error_log: str,
+                          ) -> tuple[dict, str]:
+    """Start the resident server once, wait for its ready line, quit.
+
+    Downloads the model into root/hf (HF_HOME) and proves the engine
+    loads on this GPU before we promise anything. stderr goes to its
+    own log and protocol lines are scanned, not taken as line 1
+    (the v4.9.0 'no response' bug). Returns (ready, detail)."""
+    server = Path(__file__).parent / server_file
+    env = dict(os.environ, HF_HOME=str(root / "hf"),
+               HF_HUB_DISABLE_PROGRESS_BARS="1",
+               TRANSFORMERS_VERBOSITY="error",
+               TOKENIZERS_PARALLELISM="false",
+               PYTHONUNBUFFERED="1")
+    log_path = data_dir() / server_log
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    ready: dict = {}
+    with open(log_path, "ab") as log_fh:
+        log_fh.write(
+            f"\n--- {name} install warm-up "
+            f"{time.strftime('%Y-%m-%d %H:%M:%S')} ---\n".encode())
+        log_fh.flush()
+        proc = subprocess.Popen(
+            [str(py), "-u", str(server), *args],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=log_fh, text=True, env=env,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        try:
+            out, _ = proc.communicate(
+                input='{"quit": true}\n', timeout=1800)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            out, _ = proc.communicate()
+            ready = {"error": "model load/download took over "
+                              "30 minutes and I stopped it"}
+        if not ready:
+            for line in (out or "").splitlines():
+                line = line.strip()
+                if not line.startswith("{"):
+                    continue
+                try:
+                    obj = json.loads(line)
+                except Exception:
+                    continue
+                if isinstance(obj, dict) and "ready" in obj:
+                    ready = obj
+                    break
+    detail = ""
+    if not ready.get("ready"):
+        tail = ""
+        try:
+            tail = log_path.read_text(
+                encoding="utf-8", errors="ignore")[-400:].strip()
+        except Exception:
+            pass
+        detail = str(ready.get("error") or
+                     (tail.splitlines()[-1] if tail else "no response"))
+        try:
+            (data_dir() / error_log).write_text(
+                f"{name} install warm-up: {detail}", encoding="utf-8")
+        except Exception:
+            pass
+    return ready, detail
 
 
 def install_expressive_voice() -> Reply:
@@ -3020,111 +3248,32 @@ def install_expressive_voice() -> Reply:
     root = ref.parent
     root.mkdir(parents=True, exist_ok=True)
     try:
-        # A venv python existing doesn't mean the install finished; if
-        # chatterbox doesn't import, (re)run the package installs.
         # The probe must check the watermarker too: perth swallows its
         # ImportError (pkg_resources, dropped by setuptools>=81) and sets
         # PerthImplicitWatermarker=None, so imports pass while Turbo dies
         # calling None. A venv in that state needs the repair install.
-        importable = py.exists() and subprocess.run(
-            [str(py), "-c",
-             "import chatterbox, torch, torchaudio, perth; "
-             "assert perth.PerthImplicitWatermarker is not None, "
-             "'perth watermarker None (pkg_resources)'"],
-            capture_output=True, timeout=300,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        ).returncode == 0
-        if not importable:
-            uv = _find_uv(root)
-            if not py.exists():
-                # Python 3.11 is what upstream tested; torch pinned below.
-                subprocess.run([str(uv), "venv", "--python", "3.11",
-                                str(root / "venv")], check=True, timeout=600)
-            # CUDA build first (RTX 2080 SUPER is sm_75, fine on cu126);
-            # plain PyPI wheel as fallback if the CUDA index is unreachable.
-            cuda = subprocess.run(
-                [str(uv), "pip", "install", "--python", str(py),
-                 "torch==2.6.0", "torchaudio==2.6.0",
-                 "--index-url", "https://download.pytorch.org/whl/cu126"],
-                timeout=3600, capture_output=True)
-            if cuda.returncode != 0:
-                subprocess.run(
-                    [str(uv), "pip", "install", "--python", str(py),
-                     "torch==2.6.0", "torchaudio==2.6.0"],
-                    check=True, timeout=3600)
-            subprocess.run(
-                [str(uv), "pip", "install", "--python", str(py),
-                 "chatterbox-tts==0.1.7", "soundfile",
+        if not _venv_importable(
+                py, "import chatterbox, torch, torchaudio, perth; "
+                    "assert perth.PerthImplicitWatermarker is not None, "
+                    "'perth watermarker None (pkg_resources)'"):
+            _install_gpu_venv(
+                root, py,
+                ["chatterbox-tts==0.1.7", "soundfile",
                  # perth (watermarker) imports pkg_resources, dropped by
                  # setuptools>=81; without it PerthImplicitWatermarker is
                  # None and Turbo dies "NoneType not callable" (#198).
                  "setuptools<81"],
-                check=True, timeout=3600)
+                torchaudio=True)
         if not ref.exists() and not _make_nova_ref(ref):
             return Reply("Chatterbox downloaded, but I couldn't record my "
                          "Kokoro reference voice to clone. Say 'install "
                          "voice' first, then 'install expressive voice' "
                          "again. Kokoro still speaks meanwhile.",
                          mood="think")
-        # Warm-up: downloads the ~4 GB model into tools/chatterbox/hf and
-        # proves the engine loads on this GPU before we promise anything.
-        # stderr goes to its own log: v4.9.0 merged it into stdout and
-        # parsed only line 1, so any download/warning line before the
-        # ready message read as "no response" and hid the real error.
-        server = Path(__file__).parent / "chatterbox_server.py"
-        env = dict(os.environ, HF_HOME=str(root / "hf"),
-                   HF_HUB_DISABLE_PROGRESS_BARS="1",
-                   TRANSFORMERS_VERBOSITY="error",
-                   TOKENIZERS_PARALLELISM="false",
-                   PYTHONUNBUFFERED="1")
-        log_path = data_dir() / "voice_server.log"
-        log_path.parent.mkdir(parents=True, exist_ok=True)
-        ready: dict = {}
-        with open(log_path, "ab") as log_fh:
-            log_fh.write(
-                f"\n--- chatterbox install warm-up "
-                f"{time.strftime('%Y-%m-%d %H:%M:%S')} ---\n".encode())
-            log_fh.flush()
-            proc = subprocess.Popen(
-                [str(py), "-u", str(server), str(ref)],
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                stderr=log_fh, text=True, env=env,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-            try:
-                out, _ = proc.communicate(
-                    input='{"quit": true}\n', timeout=1800)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                out, _ = proc.communicate()
-                ready = {"error": "model load/download took over "
-                                  "30 minutes and I stopped it"}
-            if not ready:
-                for line in (out or "").splitlines():
-                    line = line.strip()
-                    if not line.startswith("{"):
-                        continue
-                    try:
-                        obj = json.loads(line)
-                    except Exception:
-                        continue
-                    if isinstance(obj, dict) and "ready" in obj:
-                        ready = obj
-                        break
+        ready, detail = _warm_up_voice_server(
+            "chatterbox", py, "chatterbox_server.py", [str(ref)], root,
+            "voice_server.log", "voice.log")
         if not ready.get("ready"):
-            tail = ""
-            try:
-                tail = log_path.read_text(
-                    encoding="utf-8", errors="ignore")[-400:].strip()
-            except Exception:
-                pass
-            detail = str(ready.get("error") or
-                         (tail.splitlines()[-1] if tail else "no response"))
-            try:
-                (data_dir() / "voice.log").write_text(
-                    f"chatterbox install warm-up: {detail}",
-                    encoding="utf-8")
-            except Exception:
-                pass
             return Reply("Chatterbox installed but didn't load: "
                          f"{detail}. Kokoro stays my voice. Say 'voice "
                          "status' for the log tail, and tell Ziggy that "
@@ -3138,3 +3287,47 @@ def install_expressive_voice() -> Reply:
                  "just with laughs, sighs and real ups and downs. Voice "
                  "on and chat with me. First line each restart takes a "
                  "few seconds while she loads.", mood="happy")
+
+
+def install_qwen_voice() -> Reply:
+    """Qwen3-TTS 1.7B-Base in its own venv; downloads only on confirm.
+
+    Re-running repairs: a venv that doesn't import gets the pinned
+    packages reinstalled, a missing/short reference gets re-recorded,
+    and the warm-up re-proves the load. Nothing here switches the
+    selected engine — auto stays Chatterbox-first until Cat picks
+    'voice engine qwen' and gives a verdict."""
+    py, ref, txt = qwen_paths()
+    root = ref.parent
+    root.mkdir(parents=True, exist_ok=True)
+    try:
+        if not _venv_importable(
+                py, "import qwen_tts, torch, soundfile; "
+                    "from qwen_tts import Qwen3TTSModel"):
+            _install_gpu_venv(root, py, QWEN_PACKAGES)
+        if not _make_qwen_ref():
+            return Reply("Qwen downloaded, but I couldn't record my "
+                         "Kokoro reference voice to clone. Say 'install "
+                         "voice' first, then 'install qwen voice' "
+                         "again. Chatterbox and Kokoro still speak "
+                         "meanwhile.", mood="think")
+        ready, detail = _warm_up_voice_server(
+            "qwen", py, "qwen_server.py", [str(ref), str(txt)], root,
+            "qwen_server.log", "qwen_voice.log")
+        if not ready.get("ready"):
+            return Reply("Qwen installed but didn't load: "
+                         f"{detail}. Chatterbox/Kokoro stay my voice. "
+                         "Say 'voice status' for the Qwen log tail, "
+                         "and tell Ziggy that message.", mood="think")
+        device = ready.get("device", "cpu")
+    except Exception as exc:
+        return Reply(f"Qwen voice install failed ({exc}). Chatterbox "
+                     "and Kokoro still work. Tell Ziggy.", mood="think")
+    return Reply(f"Qwen voice ready on your {device.upper()}: "
+                 "Qwen3-TTS cloned my af_nova voice from the long "
+                 "reference. Say 'voice engine qwen' to try me — "
+                 "auto still uses Chatterbox first until you decide. "
+                 "Heads-up: Qwen can synthesize slower than real "
+                 "time on your card, so longer replies may pause "
+                 "between sentences; if it hiccups I fall back to "
+                 "Chatterbox, then Kokoro.", mood="happy")

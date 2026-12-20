@@ -100,26 +100,72 @@ def _plain_voice_error(raw: str) -> str:
         return ("the watermarker piece failed to load (pkg_resources/"
                 "setuptools) — say 'install expressive voice' to repair "
                 f"[{raw[:200]}]")
+    if "install qwen voice" in low or "install expressive voice" in low:
+        return raw[:300]  # server already named the repair command
     if "no module" in low or "modulenotfound" in low:
-        return f"a piece of the install is missing [{raw[:160]}]"
+        return ("a piece of the install is missing — re-run its "
+                f"install command to repair [{raw[:160]}]")
     return raw[:300] or "no response from the voice engine"
 
 
-class _ChatterboxClient:
-    """Resident Chatterbox-Turbo process: model loads once, then each
-    sentence is a JSON line. Any failure -> caller falls back to Kokoro.
-    stderr goes to voice_server.log so failures are diagnosable."""
+def _chatterbox_spec():
+    """(venv python, server args, HF_HOME, installed?) for Chatterbox."""
+    try:
+        from .agent import chatterbox_paths
+    except ImportError:
+        from agent import chatterbox_paths
+    py, ref = chatterbox_paths()
+    return py, [str(ref)], ref.parent / "hf", py.exists() and ref.exists()
+
+
+def _qwen_spec():
+    """(venv python, server args, HF_HOME, installed?) for Qwen3-TTS."""
+    try:
+        from .agent import qwen_paths
+    except ImportError:
+        from agent import qwen_paths
+    py, ref, ref_text = qwen_paths()
+    return (py, [str(ref), str(ref_text)], ref.parent / "hf",
+            py.exists() and ref.exists() and ref_text.exists())
+
+
+class _ResidentVoiceClient:
+    """Resident GPU voice process: model loads once, then each sentence
+    is a JSON line. Any failure -> caller falls back down the chain.
+    stderr goes to a per-engine server log so failures are diagnosable.
+
+    Chatterbox (~3-4 GB VRAM) and Qwen3-TTS (~5.6 GB) cannot both be
+    resident on the 8 GB card next to Ollama, so starting one stops
+    the other (see _stop_other_gpu_voices). The stopped engine simply
+    reloads next time it is picked."""
 
     LOAD_TIMEOUT = 900      # first load may finish a model download
     SYNTH_TIMEOUT = 240
 
-    def __init__(self) -> None:
+    def __init__(self, name: str, server_file: str, spec_fn,
+                 server_log: str, error_log: str, popen=None) -> None:
+        self.name = name
+        self.server_file = server_file
+        self.spec_fn = spec_fn
+        self.server_log = server_log
+        self.error_log = error_log
+        self._popen = popen  # injectable for tests
         self.proc = None
         self.lock = threading.Lock()
         self.dead = False
         self.retried = False
         self.last_error = ""
+        self.device = ""
         self._lines = None  # queue of stdout lines from reader thread
+        self._log_fh = None
+
+    @property
+    def running(self) -> bool:
+        return self.proc is not None and self.proc.poll() is None
+
+    def state(self) -> dict:
+        return {"running": self.running, "dead": self.dead,
+                "device": self.device, "last_error": self.last_error}
 
     def _reader(self, stream, queue) -> None:
         try:
@@ -138,48 +184,49 @@ class _ChatterboxClient:
             remaining = deadline - time.time()
             if remaining <= 0:
                 raise RuntimeError(
-                    f"voice engine didn't answer within {int(timeout)}s "
-                    f"(last output: {' | '.join(seen[-3:])[:200] or 'none'})")
+                    f"{self.name} voice engine didn't answer within "
+                    f"{int(timeout)}s (last output: "
+                    f"{' | '.join(seen[-3:])[:200] or 'none'})")
             try:
                 line = self._lines.get(timeout=min(remaining, 5))
             except _queue.Empty:
                 if self.proc is not None and self.proc.poll() is not None:
                     raise RuntimeError(
-                        "voice engine exited while loading "
+                        f"{self.name} voice engine exited while loading "
                         f"(code {self.proc.returncode}); see voice status")
                 continue
             if line is None:
                 raise RuntimeError(
-                    "voice engine closed its output while loading; "
-                    "see voice status for the log tail")
+                    f"{self.name} voice engine closed its output while "
+                    "loading; see voice status for the log tail")
             seen.append(line.strip())
             obj = _scan_protocol([line], want)
             if obj is not None:
                 return obj
 
     def _start(self) -> bool:
-        try:
-            from .agent import chatterbox_paths, data_dir
-        except ImportError:
-            from agent import chatterbox_paths, data_dir
-        py, ref = chatterbox_paths()
-        if not (py.exists() and ref.exists()):
+        py, args, hf_home, installed = self.spec_fn()
+        if not installed:
+            # Never evict the other GPU engine for an engine that
+            # isn't even installed; the caller falls back instead.
             return False
-        server = Path(__file__).parent / "chatterbox_server.py"
-        env = dict(os.environ, HF_HOME=str(ref.parent / "hf"),
+        _stop_other_gpu_voices(self.name)
+        server = Path(__file__).parent / self.server_file
+        env = dict(os.environ, HF_HOME=str(hf_home),
                    HF_HUB_DISABLE_PROGRESS_BARS="1",
                    TRANSFORMERS_VERBOSITY="error",
                    TOKENIZERS_PARALLELISM="false",
                    PYTHONUNBUFFERED="1")
-        log_path = data_dir() / "voice_server.log"
+        log_path = data_dir() / self.server_log
         log_path.parent.mkdir(parents=True, exist_ok=True)
         self._log_fh = open(log_path, "ab")
         self._log_fh.write(
-            f"\n--- chatterbox start {time.strftime('%Y-%m-%d %H:%M:%S')} ---\n"
-            .encode())
+            f"\n--- {self.name} start "
+            f"{time.strftime('%Y-%m-%d %H:%M:%S')} ---\n".encode())
         self._log_fh.flush()
-        self.proc = subprocess.Popen(
-            [str(py), "-u", str(server), str(ref)],
+        popen = self._popen or subprocess.Popen
+        self.proc = popen(
+            [str(py), "-u", str(server), *args],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=self._log_fh, text=True, env=env,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
@@ -192,19 +239,32 @@ class _ChatterboxClient:
         if not ready.get("ready"):
             raise RuntimeError(_plain_voice_error(
                 str(ready.get("error", "voice server failed"))))
+        self.device = str(ready.get("device", ""))
         return True
 
-    def _kill(self) -> None:
+    def stop(self) -> None:
+        """Kill the resident process (frees its VRAM). Not a failure:
+        the engine reloads on its next synth."""
         if self.proc is not None:
             try:
                 self.proc.kill()
             except Exception:
                 pass
             self.proc = None
+        if self._log_fh is not None:
+            try:
+                self._log_fh.close()
+            except Exception:
+                pass
+            self._log_fh = None
 
-    def synth(self, text: str, temperature: float) -> str | None:
+    _kill = stop
+
+    def synth(self, text: str, temperature: float | None = None) -> str | None:
         """Synthesize one sentence; return wav path or None on failure.
-        One fresh-process retry, then rest for the session."""
+        One fresh-process retry, then rest for the session. CUDA OOM
+        rests immediately: reloading several GB into a full card only
+        fails slower, and the fallback voice should start now."""
         import tempfile
         with self.lock:
             if self.dead:
@@ -218,9 +278,10 @@ class _ChatterboxClient:
                             suffix=".wav", delete=False) as fh:
                         wav = fh.name
                     assert self.proc.stdin
-                    self.proc.stdin.write(json.dumps(
-                        {"text": text, "out": wav,
-                         "temperature": temperature}) + "\n")
+                    payload = {"text": text, "out": wav}
+                    if temperature is not None:
+                        payload["temperature"] = temperature
+                    self.proc.stdin.write(json.dumps(payload) + "\n")
                     self.proc.stdin.flush()
                     reply = self._await("ok", self.SYNTH_TIMEOUT)
                     if reply.get("ok") and os.path.exists(wav) \
@@ -232,11 +293,14 @@ class _ChatterboxClient:
                 except Exception as exc:
                     self.last_error = str(exc)
                     try:
-                        (data_dir() / "voice.log").write_text(
-                            f"chatterbox: {exc}", encoding="utf-8")
+                        (data_dir() / self.error_log).write_text(
+                            f"{self.name}: {exc}", encoding="utf-8")
                     except Exception:
                         pass
-                    self._kill()
+                    self.stop()
+                    if "out of memory" in str(exc).lower():
+                        self.dead = True
+                        return None
                     if attempt == 1 and not self.retried:
                         self.retried = True
                         continue  # one retry with a fresh process
@@ -245,7 +309,58 @@ class _ChatterboxClient:
             return None
 
 
-_CHATTERBOX = _ChatterboxClient()
+class _ChatterboxClient(_ResidentVoiceClient):
+    """Back-compat constructor (tests/tools may import it)."""
+
+    def __init__(self, **kwargs) -> None:
+        kwargs.setdefault("spec_fn", _chatterbox_spec)
+        super().__init__("chatterbox", "chatterbox_server.py",
+                         server_log="voice_server.log",
+                         error_log="voice.log", **kwargs)
+
+
+class _QwenClient(_ResidentVoiceClient):
+    def __init__(self, **kwargs) -> None:
+        kwargs.setdefault("spec_fn", _qwen_spec)
+        super().__init__("qwen", "qwen_server.py",
+                         server_log="qwen_server.log",
+                         error_log="qwen_voice.log", **kwargs)
+
+
+def _make_chatterbox_client() -> _ResidentVoiceClient:
+    return _ChatterboxClient()
+
+
+def _make_qwen_client() -> _ResidentVoiceClient:
+    return _QwenClient()
+
+
+_CHATTERBOX = _make_chatterbox_client()
+_QWEN = _make_qwen_client()
+# GPU voice engines are mutually exclusive on the 8 GB card.
+_GPU_VOICE_CLIENTS = {"chatterbox": _CHATTERBOX, "qwen": _QWEN}
+
+
+def _stop_other_gpu_voices(name: str) -> None:
+    for other_name, client in _GPU_VOICE_CLIENTS.items():
+        if other_name != name:
+            client.stop()
+
+
+def voice_engine_state() -> dict:
+    return {name: client.state()
+            for name, client in _GPU_VOICE_CLIENTS.items()}
+
+
+def _reset_voice_client(name: str) -> None:
+    """Re-arm an engine after a successful (re)install: a client that
+    rested after a failure must not stay dead until app restart."""
+    client = _GPU_VOICE_CLIENTS.get(name)
+    if client is not None:
+        client.stop()
+        client.dead = False
+        client.retried = False
+        client.last_error = ""
 
 
 def _synth_kokoro(text: str) -> str | None:
@@ -271,7 +386,7 @@ def _synth_kokoro(text: str) -> str | None:
     return wav
 
 
-def _speak_sentences(sentences: list[str], synth) -> int:
+def _speak_sentences(sentences: list[str], synth, play=None) -> int:
     """Pipeline: synthesize sentence i+1 while i plays. Returns how many
     sentences were spoken; caller falls back for the remainder only."""
     import queue as _queue
@@ -297,17 +412,102 @@ def _speak_sentences(sentences: list[str], synth) -> int:
         wav = ready.get()
         if wav is None:
             break
-        _play_wav(wav)
+        (play or _play_wav)(wav)
         spoke += 1
     return spoke
 
 
-def speak(text: str, female: bool = False, mood: str = "idle") -> None:
-    """Expressive Chatterbox if installed, else Kokoro -> Piper -> SAPI.
+def _voice_chain(engine: str) -> list[str]:
+    """Fallback order per engine pick. Auto stays Chatterbox-first and
+    does not load Qwen at all until Cat picks it explicitly and gives
+    a verdict; picking qwen falls back qwen -> chatterbox -> kokoro
+    -> piper -> SAPI."""
+    chains = {
+        "auto": ["chatterbox", "kokoro", "piper", "sapi"],
+        "chatterbox": ["chatterbox", "kokoro", "piper", "sapi"],
+        "qwen": ["qwen", "chatterbox", "kokoro", "piper", "sapi"],
+        "kokoro": ["kokoro", "piper", "sapi"],
+        "piper": ["piper", "sapi"],
+        "sapi": ["sapi"],
+    }
+    return chains.get((engine or "auto").lower(), chains["auto"])
 
-    Sentence-streamed: first sentence starts speaking while the rest
-    synthesize. Engine choice: config voice_engine
-    (auto|chatterbox|kokoro|piper|sapi), set by 'voice engine ...'.
+
+def _speak_chain(text: str, engine: str = "auto", mood: str = "idle",
+                 female: bool = False, clients: dict | None = None,
+                 kokoro_synth=None, piper_fn=None, sapi_fn=None,
+                 play=None) -> str:
+    """Blocking speech with remainder-only fallback (never repeats a
+    sentence). Returns the engine that finished the line. Injectable
+    synth/play functions keep routing unit-testable off Windows."""
+    try:
+        from .voice_text import (clean_reply, expressive_text,
+                                 mood_temperature, split_sentences,
+                                 strip_tags)
+    except ImportError:
+        from voice_text import (clean_reply, expressive_text,
+                                mood_temperature, split_sentences,
+                                strip_tags)
+    clients = clients or _GPU_VOICE_CLIENTS
+    plain = _speech_clean(text)
+    if not plain:
+        return "none"
+    for step in _voice_chain(engine):
+        if step == "qwen":
+            # Base has no emotion tags/instructions: strip tags and
+            # written cues, keep punctuation/spelled laughter. Short
+            # first chunk (~60 chars): no true streaming and possibly
+            # slower-than-realtime synthesis, so first words are cheap
+            # and later sentences synthesize while earlier ones play.
+            source = (strip_tags(clean_reply(text)) or plain)[:900]
+            sentences = split_sentences(source, first_limit=60)
+            if sentences:
+                done = _speak_sentences(
+                    sentences,
+                    lambda s: clients["qwen"].synth(s),
+                    play=play)
+                if done >= len(sentences):
+                    return "qwen"
+                plain = " ".join(sentences[done:])
+                text = plain  # remainder only from here on
+        elif step == "chatterbox":
+            expressive = expressive_text(clean_reply(text), mood)
+            sentences = split_sentences(expressive)
+            temp = mood_temperature(mood)
+            if sentences:
+                done = _speak_sentences(
+                    sentences,
+                    lambda s: clients["chatterbox"].synth(s, temp),
+                    play=play)
+                if done >= len(sentences):
+                    return "chatterbox"
+                plain = " ".join(strip_tags(s) for s in sentences[done:])
+                text = plain
+        elif step == "kokoro":
+            sentences = split_sentences(plain)
+            if sentences:
+                done = _speak_sentences(
+                    sentences, kokoro_synth or _synth_kokoro, play=play)
+                if done >= len(sentences):
+                    return "kokoro"
+                plain = " ".join(sentences[done:])
+                text = plain
+        elif step == "piper":
+            if (piper_fn or _speak_piper)(plain, female):
+                return "piper"
+        elif step == "sapi":
+            (sapi_fn or _speak_sapi)(plain, female)
+            return "sapi"
+    return "sapi"
+
+
+def speak(text: str, female: bool = False, mood: str = "idle") -> None:
+    """Speak a reply, sentence-streamed, with engine fallback.
+
+    Engine choice: config voice_engine
+    (auto|qwen|chatterbox|kokoro|piper|sapi), set by
+    'voice engine ...'. Auto is Chatterbox-first; Qwen only runs
+    when picked explicitly (see _voice_chain).
     """
     if sys.platform != "win32":
         return
@@ -315,41 +515,7 @@ def speak(text: str, female: bool = False, mood: str = "idle") -> None:
 
     def work() -> None:
         with _SPEECH_LOCK:
-            try:
-                from .voice_text import (clean_reply, expressive_text,
-                                         mood_temperature, split_sentences,
-                                         strip_tags)
-            except ImportError:
-                from voice_text import (clean_reply, expressive_text,
-                                        mood_temperature, split_sentences,
-                                        strip_tags)
-            plain = _speech_clean(text)
-            if not plain:
-                return
-            if engine in ("auto", "chatterbox"):
-                expressive = expressive_text(clean_reply(text), mood)
-                sentences = split_sentences(expressive)
-                temp = mood_temperature(mood)
-                if sentences:
-                    done = _speak_sentences(
-                        sentences,
-                        lambda s: _CHATTERBOX.synth(s, temp))
-                    if done >= len(sentences):
-                        return
-                    # Speak only what Chatterbox didn't, never repeat.
-                    plain = " ".join(
-                        strip_tags(s) for s in sentences[done:])
-            if engine in ("auto", "chatterbox", "kokoro"):
-                sentences = split_sentences(plain)
-                if sentences:
-                    done = _speak_sentences(sentences, _synth_kokoro)
-                    if done >= len(sentences):
-                        return
-                    plain = " ".join(sentences[done:])
-            if engine in ("auto", "chatterbox", "kokoro", "piper"):
-                if _speak_piper(plain, female):
-                    return
-            _speak_sapi(plain, female)
+            _speak_chain(text, engine=engine, mood=mood, female=female)
 
     threading.Thread(target=work, daemon=True).start()
 
@@ -869,13 +1035,25 @@ class ZiggyWindow:
                     "git_commit",
                     "blender_freeform", "self_update", "tool_install",
                     "render_anim", "create_repo", "github_login", "upgrade_brain", "hunyuan", "install_voice",
-                    "install_expressive_voice", "desktop_install",
+                    "install_expressive_voice", "install_qwen_voice",
+                    "desktop_install",
                     "desktop_step", "desktop_plan"):
             self._say(self.name, "Working on it…", mood="think")
             self.mood, self.mood_until = "think", time.time() + 900
 
             def work() -> None:
+                if kind in ("install_expressive_voice",
+                            "install_qwen_voice"):
+                    # Warm-up loads the model in a fresh process;
+                    # resident engines must free their VRAM first.
+                    for client in _GPU_VOICE_CLIENTS.values():
+                        client.stop()
                 result = execute_action(action, self.brain.memory)
+                if result is not None and result.mood == "happy":
+                    if kind == "install_qwen_voice":
+                        _reset_voice_client("qwen")
+                    elif kind == "install_expressive_voice":
+                        _reset_voice_client("chatterbox")
                 self.brain.journal(f"Ran: {action.get('label', kind)}")
                 if result is not None:
                     self.root.after(0, lambda: self._deliver(result))
