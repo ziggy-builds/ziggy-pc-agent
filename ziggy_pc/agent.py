@@ -19,8 +19,13 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
+try:
+    from .mind import Mind, facet_for
+except ImportError:  # direct script use
+    from mind import Mind, facet_for
+
 APP_NAME = "ZiggyPC"
-VERSION = "4.2.1"
+VERSION = "4.3.0"
 
 KNOWN_APPS = {
     "notepad": "notepad.exe", "calculator": "calc.exe", "paint": "mspaint.exe",
@@ -308,6 +313,7 @@ class Brain:
         self.llm_code = llm_code or llm
         self.embedder = embedder
         self.config = config or {}
+        self.mind = Mind(data_dir())
 
     def journal(self, event: str) -> None:
         try:
@@ -370,6 +376,7 @@ class Brain:
                 "• Mic button: talk to me, I talk back\n"
                 "• “build in blender: a swamp with dead trees” (free-form)\n"
                 "• “recall raptor”, “journal”, “check for updates”\n"
+                "• “mood”, “drives”, “what are you thinking” — my inner life\n"
                 "• 👁 Look button: I describe your screen (local vision)\n"
                 "• “blender status”, “git status”, “ollama status”, “time”\n"
                 "• “search web …”, “read <url>” — live websites\n"
@@ -878,10 +885,34 @@ class Brain:
                          action={"kind": "open_path", "target": str(folder),
                                  "label": str(folder)})
 
+        if t in ("mood", "drives", "how do you feel", "your mood",
+                 "inner life"):
+            return Reply(self.mind.describe(), mood="happy")
+        if t in ("what are you thinking", "idle thought", "thoughts",
+                 "what's on your mind"):
+            thought = self.mind.idle_thought()
+            self.journal(f"Idle thought: {thought}")
+            return Reply(thought, mood="think")
+        if t in ("facets", "your facets", "personality"):
+            return Reply(
+                "Three facets, one Nova: Builder (games/Blender/GitHub), "
+                "Promo (GalaxyWrites host), Companion (just us). I pick "
+                "per message. Right now I feel "
+                f"{self.mind.mood_label()}.", mood="happy")
+
         # free chat: local LLM if wired, else honest offline fallback
         if self.llm is not None:
+            facet = self.mind.interact(raw)
+            persona = self.config.get("skin", "nova")
+            system = PERSONAS.get(persona, PERSONAS["nova"]) + \
+                self.mind.prompt_suffix(facet)
             try:
-                answer = self.llm(raw)
+                answer = self.llm(raw, system=system)
+            except TypeError:
+                try:
+                    answer = self.llm(raw)
+                except Exception:
+                    answer = None
             except Exception:
                 answer = None
             if answer:

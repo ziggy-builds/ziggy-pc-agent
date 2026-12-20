@@ -77,7 +77,7 @@ class ZiggyWindow:
         self.root = tk.Tk()
         self.root.title("Ziggy PC" if self.cfg.get('skin') == 'ziggy' else "Nova PC")
         self.root.configure(bg=NAVY)
-        self.root.geometry("360x560+40+40")
+        self.root.geometry("360x720+40+40")
         self.root.minsize(320, 480)
         self.root.attributes("-topmost", bool(self.cfg["always_on_top"]))
 
@@ -111,10 +111,10 @@ class ZiggyWindow:
                     zf.extractall(ASSETS)
         self._load_anim()
 
-        self.canvas = tk.Canvas(self.root, width=360, height=210, bg=NAVY,
+        self.canvas = tk.Canvas(self.root, width=360, height=350, bg=NAVY,
                                 highlightthickness=0)
         self.canvas.pack(fill="x")
-        self.sprite = self.canvas.create_image(180, 105, image=self.images.get("idle"))
+        self.sprite = self.canvas.create_image(180, 175, image=self.images.get("idle"))
         self.canvas.bind("<ButtonPress-1>", self._drag_start)
         self.canvas.bind("<B1-Motion>", self._drag_move)
         self.canvas.bind("<Double-Button-1>", lambda e: self._send("help"))
@@ -161,8 +161,19 @@ class ZiggyWindow:
                   "Blender, my memory is a file in your Documents, and "
                   "I work offline. Say “help”.")
         threading.Thread(target=self._wire_llm, daemon=True).start()
+        self._last_chat = __import__("time").time()
+        self.root.after(600_000, self._idle_thought)
         self._animate()
         self.entry.focus_set()
+
+    def _idle_thought(self) -> None:
+        import time as _t
+        if _t.time() - self._last_chat >= 590:
+            thought = self.brain.mind.idle_thought()
+            self.brain.journal(f"Idle thought: {thought}")
+            self._say(self.name, thought, mood="think")
+            self._last_chat = _t.time()
+        self.root.after(600_000, self._idle_thought)
 
     def _load_anim(self) -> None:
         self.anim = {}
@@ -450,6 +461,7 @@ class ZiggyWindow:
         if not text:
             return
         self.entry.delete(0, "end")
+        self._last_chat = time.time()
         self._say("Cat", text)
         self.mood = "think"
         self.mood_until = time.time() + 30

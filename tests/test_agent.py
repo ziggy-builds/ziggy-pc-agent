@@ -182,3 +182,18 @@ class V4Tests(unittest.TestCase):
         from ziggy_pc.agent import PERSONAS
         self.assertIn("Nova", PERSONAS["nova"])
         self.assertIn("AI-generated", PERSONAS["nova"])
+
+
+class MindTests(unittest.TestCase):
+    def test_drives_facets_and_prompt(self):
+        from ziggy_pc.mind import Mind, facet_for
+        self.assertEqual(facet_for("fix the blender build"), "builder")
+        self.assertEqual(facet_for("post the payhip promo"), "promo")
+        self.assertEqual(facet_for("hey nova"), "companion")
+        with tempfile.TemporaryDirectory() as td:
+            m = Mind(Path(td))
+            m.interact("build a game in blender?")
+            self.assertTrue((Path(td) / "drives.json").exists())
+            self.assertIn("Builder facet", m.prompt_suffix("builder"))
+            self.assertIn("feeling", m.describe())
+            self.assertTrue(m.idle_thought())
