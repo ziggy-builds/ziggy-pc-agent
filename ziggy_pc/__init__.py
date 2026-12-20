@@ -1,2 +1,2 @@
 """Ziggy PC - a Blender-bodied AI agent that lives on your Windows PC."""
-__version__ = "4.7.3"
+__version__ = "4.8.0"

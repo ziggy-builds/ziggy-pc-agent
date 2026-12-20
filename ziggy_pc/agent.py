@@ -25,7 +25,7 @@ except ImportError:  # direct script use
     from mind import Mind, facet_for
 
 APP_NAME = "ZiggyPC"
-VERSION = "4.7.3"
+VERSION = "4.8.0"
 
 KNOWN_APPS = {
     "notepad": "notepad.exe", "calculator": "calc.exe", "paint": "mspaint.exe",
@@ -315,6 +315,7 @@ class Brain:
         self.config = config or {}
         self.mind = Mind(data_dir())
         self.history: list[dict] = []
+        self.attached: str = ""
 
     # -- last Blender build (survives restart, unlike chat history) ------
     def _remember_build(self, desc: str) -> None:
@@ -377,6 +378,70 @@ class Brain:
                              "label": f"folder {hits[0].parent}"})
 
     # -- main ---------------------------------------------------------------
+    def attach(self, path: str) -> Reply:
+        """Read a file Cat sent: text/code directly, photos via vision."""
+        f = Path(path)
+        if not f.exists():
+            return Reply(f"Can't find {f.name}.", mood="think")
+        ext = f.suffix.lower()
+        self.journal(f"Cat attached {f.name}")
+        if ext in (".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"):
+            model = self.config.get("vision_model",
+                                    "qwen3-vl:4b-instruct")
+            endpoint = self.config.get("ollama_endpoint",
+                                       "http://localhost:11434")
+            try:
+                seen = vision_ask(str(f),
+                                  "Describe this image in detail: "
+                                  "subject, colours, text if any, "
+                                  "style, anything notable.",
+                                  model, endpoint)
+            except Exception as exc:
+                return Reply(f"I see {f.name} but my vision model "
+                             f"failed ({exc}). Is Ollama running and "
+                             f"{model} pulled?", mood="think")
+            self.attached = f"[Photo {f.name}] {seen}"
+            self.history.append({"role": "user",
+                                 "content": f"[sent photo {f.name}]"})
+            self.history.append({"role": "assistant",
+                                 "content": seen})
+            return Reply(f"Got it — looking at {f.name}. {seen}",
+                         mood="happy")
+        if ext == ".zip":
+            try:
+                with zipfile.ZipFile(f) as zf:
+                    names = zf.namelist()[:60]
+                self.attached = (f"[Zip {f.name}] contains:\n"
+                                 + "\n".join(names))
+                return Reply(f"{f.name} has {len(names)} files:\n"
+                             + "\n".join(names[:20]), mood="happy")
+            except Exception as exc:
+                return Reply(f"Couldn't open that zip ({exc}).",
+                             mood="think")
+        if ext == ".pdf":
+            raw = f.read_bytes()
+            text = " ".join(
+                m.decode("latin-1", "ignore")
+                for m in re.findall(rb"\(([^()]{2,})\)", raw))
+            if len(text) < 40:
+                return Reply(f"{f.name} is a PDF I can't extract "
+                             "text from (scanned/compressed). "
+                             "Screenshot a page and send that?",
+                             mood="think")
+            self.attached = f"[PDF {f.name}] {text[:6000]}"
+            return Reply(f"Read {f.name} ({len(text)} chars). "
+                         "Ask me about it.", mood="happy")
+        try:
+            text = f.read_text(encoding="utf-8", errors="strict")
+        except Exception:
+            return Reply(f"{f.name} looks binary — I can read text, "
+                         "code, photos, PDFs and zips.", mood="think")
+        self.attached = f"[File {f.name}]\n{text[:6000]}"
+        preview = text.strip().splitlines()[:3]
+        return Reply(f"Read {f.name} ({len(text)} chars). "
+                     + " / ".join(preview)[:200]
+                     + " — ask me anything about it.", mood="happy")
+
     def handle(self, text: str) -> Reply:
         raw = text.strip()
         t = raw.lower().strip(" .!?")
@@ -1030,6 +1095,9 @@ class Brain:
             persona = self.config.get("skin", "nova")
             system = PERSONAS.get(persona, PERSONAS["nova"]) + \
                 self.mind.prompt_suffix(facet)
+            if self.attached:
+                system += ("\nCat attached a file; its content:\n"
+                           + self.attached[:6000])
             try:
                 answer = self.llm(raw, system=system,
                                   history=list(self.history))

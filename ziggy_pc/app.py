@@ -233,7 +233,8 @@ class ZiggyWindow:
 
         bar = tk.Frame(self.root, bg=NAVY)
         bar.pack(fill="x", padx=10, pady=(0, 10))
-        for label, fn in (("Help", lambda: self._send("help")),
+        for label, fn in (("📎 File", self._attach),
+                          ("Help", lambda: self._send("help")),
                           ("🎙 Mic", self._listen),
                           ("👁 Look", self._look),
                           ("Voice", self._toggle_voice),
@@ -504,6 +505,21 @@ class ZiggyWindow:
         self.mood_until = time.time() + 4.0
         if who == self.name and self.cfg.get("voice"):
             speak(text, female=(self.name == "Nova"))
+
+    def _attach(self) -> None:
+        from tkinter import filedialog
+        path = filedialog.askopenfilename(
+            title="Send Nova a file or photo")
+        if not path:
+            return
+        self._say("Cat", f"[sent {Path(path).name}]")
+        self._say(self.name, "Reading it…", mood="think")
+
+        def work() -> None:
+            reply = self.brain.attach(path)
+            self.root.after(0, lambda: self._deliver(reply))
+
+        threading.Thread(target=work, daemon=True).start()
 
     def _listen(self) -> None:
         """Push-to-talk: Windows speech recognition, one utterance."""
