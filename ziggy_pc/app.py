@@ -869,7 +869,8 @@ class ZiggyWindow:
                     "git_commit",
                     "blender_freeform", "self_update", "tool_install",
                     "render_anim", "create_repo", "github_login", "upgrade_brain", "hunyuan", "install_voice",
-                    "install_expressive_voice"):
+                    "install_expressive_voice", "desktop_install",
+                    "desktop_step", "desktop_plan"):
             self._say(self.name, "Working on it…", mood="think")
             self.mood, self.mood_until = "think", time.time() + 900
 

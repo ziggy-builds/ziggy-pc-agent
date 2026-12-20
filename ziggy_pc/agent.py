@@ -22,11 +22,13 @@ from pathlib import Path
 
 try:
     from .mind import Mind, facet_for
+    from . import desktop_control as dc
 except ImportError:  # direct script use
     from mind import Mind, facet_for
+    import desktop_control as dc
 
 APP_NAME = "ZiggyPC"
-VERSION = "4.9.4"
+VERSION = "4.10.0"
 
 KNOWN_APPS = {
     "notepad": "notepad.exe", "calculator": "calc.exe", "paint": "mspaint.exe",
@@ -480,7 +482,8 @@ class Brain:
     """Offline command brain. `llm` is an optional callable(str)->str|None."""
 
     def __init__(self, memory: Memory | None = None, llm=None,
-                 llm_code=None, embedder=None, config: dict | None = None):
+                 llm_code=None, embedder=None, config: dict | None = None,
+                 desktop=None):
         self.memory = (memory or Memory()).load()
         self.llm = llm
         self.llm_code = llm_code or llm
@@ -493,6 +496,12 @@ class Brain:
         # still resolve after a restart/update.
         self._upgrade_picks: list[dict] = self._load_upgrade_picks()
         self._last_reply_text: str = ""       # anti-repeat guard
+        # Desktop hands (agent-desktop): injected in tests, else
+        # built lazily against data_dir(). Pending = a destructive
+        # or headed action awaiting Cat's typed double-confirm.
+        self._desktop = desktop
+        self._desktop_injected = desktop is not None
+        self._desktop_pending: dict | None = None
 
     # -- last Blender build (survives restart, unlike chat history) ------
     def _remember_build(self, desc: str) -> None:
@@ -714,6 +723,227 @@ class Brain:
             "it (I ask first), or “open it” to look.",
             mood="happy")
 
+
+    # -- desktop hands (agent-desktop, v4.10) ---------------------------
+    def _hands(self):
+        if self._desktop is None:
+            self._desktop = dc.DesktopHands(data_dir())
+        return self._desktop
+
+    def _desktop_missing(self) -> Reply:
+        return Reply(
+            "My desktop hands aren't installed yet, so I can't "
+            "click or type in your apps. Say “install desktop "
+            "hands” and I'll fetch the pinned agent-desktop "
+            f"v{dc.PINNED_VERSION} (asks first). Meanwhile the 👁 "
+            "Look button shows me your screen, and “open <app>” "
+            "still launches things.", mood="think")
+
+    def _desktop_status(self) -> Reply:
+        hands = self._hands()
+        if not hands.installed():
+            return self._desktop_missing()
+        try:
+            version = hands.version()
+            status = hands.status()
+        except dc.DesktopError as exc:
+            return Reply(
+                f"Desktop hands are installed but unhealthy: {exc} "
+                "The 👁 Look button and “open <app>” still work.",
+                mood="think")
+        perms = status.get("permissions") or {}
+        perm_bits = ", ".join(
+            f"{name}: {(info or {}).get('state', '?')}"
+            for name, info in perms.items())
+        return Reply(
+            f"Desktop hands ready: agent-desktop "
+            f"v{version.get('version', dc.PINNED_VERSION)} "
+            f"({version.get('os', '?')}/{version.get('target', '?')}), "
+            f"headless by default. Permissions — {perm_bits or 'n/a'}. "
+            "Try “what's open” or “look at <app>”.", mood="happy")
+
+    def _desktop_list_apps(self) -> Reply:
+        hands = self._hands()
+        if not hands.installed():
+            return self._desktop_missing()
+        try:
+            apps = hands.list_apps()
+        except dc.DesktopError as exc:
+            return Reply(f"Couldn't list open apps: {exc}",
+                         mood="think")
+        names = []
+        for app in apps:
+            name = (app.get("name") or app.get("app") or
+                    app.get("title") or "").strip()
+            if name and name not in names:
+                names.append(name)
+        if not names:
+            return Reply("No GUI apps reported open. “open <app>” "
+                         "launches one.", mood="idle")
+        shown = names[:30]
+        more = (f" …and {len(names) - 30} more."
+                if len(names) > 30 else "")
+        return Reply("Open right now: " + ", ".join(shown) + "."
+                     + more + "\n“look at <app>” shows its controls.",
+                     mood="happy")
+
+    def _desktop_look(self, app: str) -> Reply:
+        hands = self._hands()
+        if not hands.installed():
+            return self._desktop_missing()
+        try:
+            data = hands.snapshot(app)
+        except dc.DesktopError as exc:
+            return Reply(
+                f"Couldn't look at {app}: {exc} If it's not open, "
+                f"“open {app}” first; the 👁 Look button sees the "
+                "screen either way.", mood="think")
+        return Reply(dc.summarize_snapshot(app, data), mood="happy")
+
+    def _desktop_confirm(self, action: dict, label: str,
+                         why: str | None) -> Reply:
+        """Confirm-first; destructive/headed get a typed double-confirm."""
+        if why:
+            self._desktop_pending = {"action": action,
+                                     "label": label}
+            return Reply(
+                f"{why}\nIf you're sure, say “confirm desktop” "
+                "and I'll still ask once more before doing it. "
+                "Anything else cancels.", mood="think")
+        return Reply(f"{label} — go?", mood="think", confirm=True,
+                     action=action)
+
+    def _desktop_step_reply(self, step: dict) -> Reply:
+        hands = self._hands()
+        if not hands.installed():
+            return self._desktop_missing()
+        label = dc.describe_step(step)
+        if step["verb"] in ("click", "type"):
+            # Resolve against a fresh snapshot NOW so the confirm
+            # names the exact control; execution re-resolves.
+            try:
+                elements = dc.flatten_elements(
+                    hands.snapshot(step["app"],
+                                   headed=step.get("headed", False)))
+                element = dc.resolve_element(elements,
+                                             step["element"])
+            except dc.DesktopError as exc:
+                return Reply(str(exc), mood="think")
+            label = (f"{step['verb']} "
+                     + (f"“{step['text']}” into "
+                        if step["verb"] == "type" else "")
+                     + f"{element['role']} “{element['name']}” "
+                       f"in {step['app']}"
+                     + (" (headed)" if step.get("headed") else ""))
+            step = {**step, "element": element["name"]}
+        why = None
+        if dc.step_is_destructive(step):
+            why = (f"⚠️ That looks destructive: {label}. "
+                   "agent-desktop has no undo and neither do I.")
+        elif step.get("headed"):
+            why = (f"Headed mode moves your real cursor/focus: "
+                   f"{label}. I only do that when you ask "
+                   "explicitly, like now.")
+        action = {"kind": "desktop_step", "step": step,
+                  "label": label}
+        return self._desktop_confirm(action, label, why)
+
+    def _desktop_plan_reply(self, text: str) -> Reply:
+        hands = self._hands()
+        if not hands.installed():
+            return self._desktop_missing()
+        try:
+            steps = dc.parse_plan(text)
+        except dc.DesktopError as exc:
+            return Reply(str(exc), mood="think")
+        listing = "\n".join(
+            f"{i}. {dc.describe_step(step)}"
+            for i, step in enumerate(steps, 1))
+        label = f"desktop plan ({len(steps)} steps)"
+        why = None
+        if any(dc.step_is_destructive(step) for step in steps):
+            why = ("⚠️ This plan includes a destructive-looking "
+                   "step:\n" + listing)
+        elif any(step.get("headed") for step in steps):
+            why = ("This plan asks for headed mode (real cursor/"
+                   "focus):\n" + listing)
+        action = {"kind": "desktop_plan", "steps": steps,
+                  "label": label}
+        if why:
+            return self._desktop_confirm(action, label, why)
+        return Reply(
+            "Plan:\n" + listing + "\nI re-check the window "
+            "before every step, stop on the first error, and "
+            "“stop desktop” halts me between steps. Run it?",
+            mood="think", confirm=True, action=action)
+
+    def _desktop_route(self, raw: str, t: str) -> Reply | None:
+        """Desktop-hands commands; None = not ours, keep routing."""
+        if t in ("install desktop hands", "install desktop",
+                 "get desktop hands", "desktop hands install"):
+            if not self._desktop_injected and \
+                    platform.system() != "Windows":
+                return Reply(
+                    "Desktop hands are a Windows build (UI "
+                    "Automation) and this isn't Windows, so there's "
+                    "nothing to install here. On your PC, say "
+                    "“install desktop hands”.", mood="think")
+            if self._hands().installed():
+                return Reply(
+                    "Desktop hands are already installed. "
+                    "“desktop status” checks them; “what's open” "
+                    "uses them.", mood="happy")
+            return Reply(
+                f"Install my desktop hands? That's agent-desktop "
+                f"v{dc.PINNED_VERSION} (vercel-labs, Apache-2.0, "
+                f"pinned): a {dc.ASSET_SIZE / 1_000_000:.1f} MB "
+                f"download from GitHub, checksum-verified before "
+                f"anything runs, unpacked to my tools folder "
+                f"(exe ~{dc.EXE_SIZE / 1_000_000:.1f} MB). It's "
+                "unsigned, so Windows SmartScreen may warn the "
+                "first time it runs. It lets me see app controls "
+                "and click/type — headless by default, and I "
+                "always ask you before touching anything.",
+                mood="think", confirm=True,
+                action={"kind": "desktop_install",
+                        "label": "install desktop hands"})
+        if t in ("desktop status", "hands status",
+                 "desktop hands status"):
+            return self._desktop_status()
+        if t in ("stop desktop", "desktop stop", "stop hands"):
+            self._hands().request_stop()
+            self._desktop_pending = None
+            return Reply(
+                "Stopping desktop work — any running plan halts "
+                "before its next step, and nothing new starts "
+                "until you confirm a fresh task.", mood="idle")
+        if t in ("confirm desktop", "confirm hands"):
+            pending, self._desktop_pending = \
+                self._desktop_pending, None
+            if not pending:
+                return Reply("Nothing desktop-shaped is waiting "
+                             "for a confirm.", mood="idle")
+            return Reply(f"{pending['label']} — last ask, go?",
+                         mood="think", confirm=True,
+                         action=pending["action"])
+        if t in ("what's open", "whats open", "what is open",
+                 "list apps", "what apps are open",
+                 "what's running", "whats running"):
+            return self._desktop_list_apps()
+        m = re.match(r"(?:desktop task|desktop plan)[: ]+(.+)",
+                     raw, re.I | re.S)
+        if m:
+            return self._desktop_plan_reply(m.group(1).strip())
+        m = re.match(r"(?:look at|desktop look at|inspect) (.+)",
+                     t)
+        if m and not t.startswith("look up"):
+            return self._desktop_look(m.group(1).strip())
+        step = dc.parse_step(raw.strip(" .!?"))
+        if step is not None and step["verb"] in ("click", "type",
+                                                 "press"):
+            return self._desktop_step_reply(step)
+        return None
+
     # -- helpers ------------------------------------------------------------
     def _search_files(self, query: str) -> Reply:
         roots = [Path.home() / d for d in
@@ -854,6 +1084,9 @@ class Brain:
                 "• “recall raptor”, “journal”, “check for updates”\n"
                 "• “mood”, “drives”, “what are you thinking” — my inner life\n"
                 "• 👁 Look button: I describe your screen (local vision)\n"
+                "• “install desktop hands” — real clicks/typing in your apps (asks first, headless by default)\n"
+                "• “what's open”, “look at notepad”, “click Save in notepad”, “type hi into Search in chrome”\n"
+                "• “desktop task: click X in app; type Y into Z in app” · “stop desktop” · “desktop status”\n"
                 "• “blender status”, “git status”, “ollama status”, “time”\n"
                 "• “search web …”, “read <url>” — live websites\n"
                 "• “my github”, “create repo name” — GitHub account\n"
@@ -865,6 +1098,10 @@ class Brain:
         if t in ("hi", "hello", "hey", "yo", "hello ziggy", "hi ziggy"):
             return Reply("Hey Cat. I live here now. Say “help” for my tricks, "
                          "or just tell me what we're building.", mood="happy")
+
+        desktop_reply = self._desktop_route(raw, t)
+        if desktop_reply is not None:
+            return desktop_reply
 
         if re.search(r"\b(time|date|day is it)\b", t):
             now = datetime.now()
@@ -1800,9 +2037,41 @@ def git_commit(message: str, push: bool, memory: Memory) -> Reply:
     return Reply(text, mood="happy")
 
 
-def execute_action(action: dict, memory: Memory) -> Reply | None:
+def execute_desktop_action(action: dict, desktop=None) -> Reply:
+    """Run a confirmed desktop-hands action; honest about delivery."""
+    hands = desktop or dc.DesktopHands(data_dir())
+    kind = action.get("kind")
+    try:
+        if kind == "desktop_install":
+            result = dc.install(data_dir())
+            version = (result["version"] or {}).get(
+                "version", dc.PINNED_VERSION)
+            return Reply(
+                f"Desktop hands installed: agent-desktop "
+                f"v{version} at {result['exe']} "
+                f"({result['checksums']}; status smoke passed). "
+                "Headless by default and I ask before every "
+                "click/type. Try “what's open” or “look at "
+                "notepad”. If SmartScreen flagged it, allow "
+                "agent-desktop.exe once.", mood="happy")
+        if kind == "desktop_step":
+            return Reply("Done — " + dc.execute_step(
+                hands, action["step"]), mood="happy")
+        if kind == "desktop_plan":
+            text = dc.execute_plan(hands, action["steps"])
+            ok = text.startswith("Plan finished")
+            return Reply(text, mood="happy" if ok else "think")
+    except dc.DesktopError as exc:
+        return Reply(str(exc), mood="think")
+    return Reply(f"Unknown desktop action {kind}.", mood="think")
+
+
+def execute_action(action: dict, memory: Memory,
+                   desktop=None) -> Reply | None:
     """Run a confirmed action. None = GUI handles it (open/clipboard/timer)."""
     kind = action.get("kind")
+    if kind in ("desktop_install", "desktop_step", "desktop_plan"):
+        return execute_desktop_action(action, desktop=desktop)
     if kind == "blender_build":
         return blender_build(action["target"], action.get("color"))
     if kind == "git_clone":

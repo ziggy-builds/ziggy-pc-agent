@@ -184,3 +184,29 @@ search. Numbers inside normal chat ("build 3 trees") are not picks.
 The shortlist now persists to disk (`upgrade_picks.json`), so picks
 still resolve after a restart or update. "Open repos" shows the
 cloned folder.
+
+### v4.10.0: desktop hands — real clicks and typing in your apps
+
+Nova gets hands: [agent-desktop](https://github.com/vercel-labs/agent-desktop)
+(vercel-labs, Apache-2.0), a Rust CLI that drives Windows apps
+through UI Automation, headless by default. Say **"install desktop
+hands"** — after your confirm she downloads the pinned v1.4.1
+Windows build (~2.1 MB), verifies its SHA-256 against a pinned hash
+and the project's published checksums before anything runs, and
+unpacks `agent-desktop.exe` (~4.5 MB, unsigned — SmartScreen may
+warn once) into `Documents\ZiggyPC\tools\agent-desktop`, then
+smoke-tests it. Then: "what's open", "look at notepad" (its
+controls, compact), "click Save in notepad", "type hello into
+Search in chrome", "press ctrl+s in notepad", and multi-step plans
+— "desktop task: click X in app; type Y into Z in app" — shown
+whole, confirmed once, re-checked before every step, stopped on
+the first error or by "stop desktop". agent-desktop has no
+approval layer, so Nova supplies it: confirm-first on everything
+mutating, a typed double-confirm for destructive-looking controls
+(Delete/Send/Buy/Close…) and for headed mode (real cursor/focus,
+only when you say "headed"), an allow-list of subcommands (no
+batch/mcp/sandbox/clipboard/close), never `--force`, scrubbed
+environment, and honest delivery reporting with a re-check after
+each action. Missing/unhealthy/thin-tree cases fall back to the
+👁 Look button and "open <app>". Full detail:
+`docs/desktop-hands.md`.
