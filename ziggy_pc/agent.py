@@ -38,7 +38,7 @@ except ImportError:  # direct script use
     from self_upgrade import SelfUpgradeLoop
 
 APP_NAME = "ZiggyPC"
-VERSION = "5.3.0"
+VERSION = "5.3.1"
 
 KNOWN_APPS = {
     "notepad": "notepad.exe", "calculator": "calc.exe", "paint": "mspaint.exe",
@@ -512,6 +512,10 @@ class Brain:
         # still resolve after a restart/update.
         self._upgrade_picks: list[dict] = self._load_upgrade_picks()
         self._last_reply_text: str = ""       # anti-repeat guard
+        # Voice on (app sets this): shorter spoken replies and
+        # free chat streams clauses to the voice as the LLM
+        # produces them (v5.3.1 voice-latency fix).
+        self.spoken_mode: bool = False
         # Desktop hands (agent-desktop): injected in tests, else
         # built lazily against data_dir(). Pending = a destructive
         # or headed action awaiting Cat's typed double-confirm.
@@ -1934,7 +1938,10 @@ class Brain:
                 "reminder", f"once at {nxt.strftime('%a %H:%M')}")
         return None
 
-    def handle(self, text: str) -> Reply:
+    def handle(self, text: str, on_chunk=None) -> Reply:
+        """on_chunk(clause) gets speakable clauses of a free-chat
+        reply as the LLM streams them, so speech starts before
+        the full text exists."""
         """Route, then guard against repeating the previous reply.
 
         The canned-repeat bug: free chat answered a GitHub request
@@ -1945,7 +1952,7 @@ class Brain:
         if text.strip():
             self.mind.touch(text.strip())
             self.proactive.note_interaction()
-        reply = self._handle(text)
+        reply = self._handle(text, on_chunk=on_chunk)
         normalized = re.sub(r"\s+", " ", reply.text.strip().lower())
         if normalized and normalized == self._last_reply_text:
             reply = Reply(
@@ -1961,7 +1968,7 @@ class Brain:
             self.mind.sessions.append("assistant", reply.text)
         return reply
 
-    def _handle(self, text: str) -> Reply:
+    def _handle(self, text: str, on_chunk=None) -> Reply:
         raw = text.strip()
         t = raw.lower().strip(" .!?")
         if not t:
@@ -1990,6 +1997,7 @@ class Brain:
                 "• “jobs”, “remind me daily at 9am to …”, “every 2 hours remind me to …”, “cancel job 1” — scheduled jobs, quiet hours 23:00–08:00\n"
                 "• “propose an upgrade” — I propose ONE upgrade from my shortlist; “approve upgrade” clones it (asks first, cloned code never runs), “run setup” / “run setup step N” runs allow-listed README steps after a config backup + test gate, “keep upgrade” / “rollback upgrade”, “upgrade status” / “upgrade journal”\n"
                 "• “check-in status”, “check-ins off/on”, “check now”, “watch file <path>” — I message first only on real changes (Primal Frontier plays, GalaxyWrites shelf, finished builds, long absence), max 2/day\n"
+                "• “voice latency fast/balanced/expressive”, “voice status” — how fast she starts talking + measured timings\n"
                 "• “animation off/on”, “animation status” — my breathing/blinking presence in the window (reduced motion)\n"
                 "• 👁 Look button: I describe your screen (local vision)\n"
                 "• “install desktop hands” — real clicks/typing in your apps (asks first, headless by default)\n"
@@ -2793,6 +2801,34 @@ class Brain:
                                      "Restart me if I was "
                                      "mid-sentence."),
                          mood="happy")
+        m = re.match(r"voice latency (fast|balanced|expressive)$", t)
+        if m:
+            mode = m.group(1)
+            self.config["voice_latency"] = mode
+            try:
+                cfg_path = data_dir() / "config.json"
+                cfg = {}
+                if cfg_path.exists():
+                    cfg = json.loads(cfg_path.read_text(
+                        encoding="utf-8"))
+                cfg["voice_latency"] = mode
+                cfg_path.parent.mkdir(parents=True, exist_ok=True)
+                cfg_path.write_text(json.dumps(cfg, indent=2),
+                                    encoding="utf-8")
+            except Exception:
+                pass
+            notes = {
+                "fast": "Kokoro speaks everything - quickest first "
+                        "words, no laughs/sighs.",
+                "balanced": "Kokoro starts the reply instantly, "
+                            "Chatterbox takes over for the rest. "
+                            "Same af_nova voice, expression where "
+                            "it doesn't cost waiting.",
+                "expressive": "Chatterbox/Qwen speak everything, "
+                              "even if first words take longer.",
+            }
+            return Reply(f"Voice latency set to {mode}. "
+                         + notes[mode], mood="happy")
         if t in ("voice status", "which voice", "voice engine"):
             return Reply(voice_status(), mood="idle")
         if t in ("gpu info", "my gpu", "gpu status"):
@@ -2859,28 +2895,63 @@ class Brain:
             if self.attached:
                 system += ("\nCat attached a file; its content:\n"
                            + self.attached[:6000])
-            try:
-                answer = self.llm(raw, system=system,
-                                  history=list(self.history))
-            except TypeError:
+            answer = None
+            streamed = False
+            cap = 140 if self.spoken_mode else None
+            stream_fn = getattr(self.llm, "stream", None)
+            if on_chunk is not None and stream_fn is not None:
                 try:
-                    answer = self.llm(raw, system=system)
+                    from .voice_text import ClauseStreamer
+                except ImportError:
+                    from voice_text import ClauseStreamer
+                streamer = ClauseStreamer()
+                pieces = []
+                try:
+                    for token in stream_fn(
+                            raw, system=system,
+                            history=list(self.history),
+                            num_predict=cap):
+                        pieces.append(token)
+                        for clause in streamer.feed(token):
+                            on_chunk(clause)
+                    for clause in streamer.flush():
+                        on_chunk(clause)
+                    answer = "".join(pieces).strip() or None
+                    streamed = answer is not None
+                except Exception:
+                    answer = "".join(pieces).strip() or None
+                    streamed = answer is not None
+            if answer is None:
+                try:
+                    answer = self.llm(raw, system=system,
+                                      history=list(self.history),
+                                      num_predict=cap)
                 except TypeError:
                     try:
-                        answer = self.llm(raw)
+                        answer = self.llm(raw, system=system,
+                                          history=list(self.history))
+                    except TypeError:
+                        try:
+                            answer = self.llm(raw, system=system)
+                        except TypeError:
+                            try:
+                                answer = self.llm(raw)
+                            except Exception:
+                                answer = None
+                        except Exception:
+                            answer = None
                     except Exception:
                         answer = None
                 except Exception:
                     answer = None
-            except Exception:
-                answer = None
             if answer:
                 answer = re.sub(r"<think>.*?</think>", "",
                                 answer, flags=re.S).strip()
                 # Anti-repeat: a verbatim copy of my last reply gets
                 # one regeneration with the repeat named; the handle()
                 # guard acknowledges if it still comes back identical.
-                if re.sub(r"\s+", " ", answer.lower()) == \
+                if not streamed and re.sub(
+                        r"\s+", " ", answer.lower()) == \
                         self._last_reply_text:
                     try:
                         retry = self.llm(
@@ -2961,19 +3032,25 @@ PERSONAS = {
 def ollama_llm(model: str = "llama3.2",
                endpoint: str = "http://localhost:11434",
                persona: str = "ziggy", num_predict: int = 240):
+    num_predict_default = num_predict
     """Return a callable that chats via a local Ollama server, or None."""
-    def chat(prompt: str, system: str | None = None,
-             history: list | None = None) -> str | None:
+    def _messages(prompt, system, history):
         messages = [{"role": "system",
                      "content": system or PERSONAS.get(
                          persona, PERSONAS["ziggy"])}]
         messages += history or []
         messages.append({"role": "user", "content": prompt})
+        return messages
+
+    def chat(prompt: str, system: str | None = None,
+             history: list | None = None,
+             num_predict: int | None = None) -> str | None:
         body = json.dumps({
             "model": model, "stream": False, "think": False,
+            "keep_alive": "30m",
             "options": {"temperature": 0.7,
-                        "num_predict": num_predict},
-            "messages": messages,
+                        "num_predict": num_predict or num_predict_default},
+            "messages": _messages(prompt, system, history),
         }).encode("utf-8")
         req = urllib.request.Request(
             endpoint.rstrip("/") + "/api/chat", data=body,
@@ -2981,6 +3058,39 @@ def ollama_llm(model: str = "llama3.2",
         with urllib.request.urlopen(req, timeout=120) as resp:
             data = json.loads(resp.read().decode("utf-8"))
         return (data.get("message") or {}).get("content") or None
+
+    def stream(prompt: str, system: str | None = None,
+               history: list | None = None,
+               num_predict: int | None = None):
+        """Yield content tokens as Ollama produces them (NDJSON).
+        keep_alive holds the brain resident so a cold model load
+        never lands inside a conversation turn."""
+        body = json.dumps({
+            "model": model, "stream": True, "think": False,
+            "keep_alive": "30m",
+            "options": {"temperature": 0.7,
+                        "num_predict": num_predict or num_predict_default},
+            "messages": _messages(prompt, system, history),
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            endpoint.rstrip("/") + "/api/chat", data=body,
+            headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            for raw_line in resp:
+                line = raw_line.decode("utf-8", "ignore").strip()
+                if not line:
+                    continue
+                try:
+                    data = json.loads(line)
+                except Exception:
+                    continue
+                token = (data.get("message") or {}).get("content")
+                if token:
+                    yield token
+                if data.get("done"):
+                    break
+
+    chat.stream = stream
     return chat
 
 
@@ -4090,8 +4200,10 @@ def voice_status() -> str:
         cfg = json.loads((data_dir() / "config.json").read_text(
             encoding="utf-8"))
         selected = str(cfg.get("voice_engine", "auto")).lower()
+        latency_mode = str(cfg.get("voice_latency",
+                                   "balanced")).lower()
     except Exception:
-        pass
+        latency_mode = "balanced"
     qwen_installed = qpy.exists() and qref.exists() and qtxt.exists()
     lines = [
         "Voice engines on this PC:",
@@ -4112,7 +4224,29 @@ def voice_status() -> str:
         f"- Piper: {'installed' if pexe.exists() and pmodel.exists() else 'not installed'}",
         "- Windows SAPI: always available",
         "Pick one with 'voice engine auto/qwen/chatterbox/kokoro/piper'.",
+        f"- Latency mode: {latency_mode} "
+        "('voice latency fast/balanced/expressive')",
     ]
+    # Last measured timings (app writes voice_timings.json);
+    # time-to-first-audio is the number Cat feels.
+    try:
+        timings = json.loads((data_dir() / "voice_timings.json")
+                             .read_text(encoding="utf-8"))
+        if timings.get("ttfa_ms") is not None:
+            lines.append(
+                f"- Last reply: first audio after "
+                f"{timings['ttfa_ms'] / 1000:.1f}s "
+                f"({timings.get('engine', '?')}, "
+                f"{timings.get('mode', '?')} mode)")
+        synth = timings.get("synth_ms") or {}
+        if synth:
+            lines.append("- Last synth per chunk: " + ", ".join(
+                f"{k} {v / 1000:.1f}s" for k, v in synth.items()))
+        if timings.get("warm"):
+            lines.append("- Warm engines: "
+                         + ", ".join(timings["warm"]))
+    except Exception:
+        pass
     for label, name in (("Last voice error", "voice.log"),
                         ("Last Qwen error", "qwen_voice.log")):
         try:

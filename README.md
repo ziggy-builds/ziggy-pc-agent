@@ -339,3 +339,23 @@ Nova/Ziggy skins keep their fallbacks, animation pauses minimized.
 reduced-motion switch, persisted in config. Sprites stay 2D
 expression art — timing, not lip-sync. Full detail:
 `docs/animated-presence.md`.
+
+### v5.3.1: voice latency — she starts talking with the text
+
+Cat: "takes forever to hear her voice its way behind the text."
+Root causes: the full LLM reply generated in silence before any
+speech, a 140-char first chunk, Kokoro reloading its model in a
+fresh subprocess per sentence, no engine prewarm, and utterances
+queueing behind each other with no interrupt. Fixes: Ollama token
+streaming into clause-sized speech (first clause ~48 chars, spoken
+while the rest generates; brain kept resident with keep_alive),
+resident Kokoro server (load once), prewarm at startup / Voice-on /
+message-send (overlaps thinking), tiny first chunks per engine,
+**"voice latency fast/balanced/expressive"** (default balanced:
+Kokoro speaks the first clause instantly, Chatterbox the rest —
+same af_nova voice; fast = Kokoro only; expressive = selected
+engine throughout; slow measured Chatterbox auto-degrades),
+barge-in (new message drops queued speech and purges playback),
+spoken replies capped (~140 tokens / ~520 chars; bubble keeps full
+text), and **"voice status"** now reports measured
+time-to-first-audio, per-engine synth time and warm engines.

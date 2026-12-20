@@ -204,7 +204,7 @@ class RoutingTests(unittest.TestCase):
         # Partial: Qwen speaks chunk 1, fails chunk 2; Chatterbox
         # gets only the remainder, never repeats chunk 1.
         qwen = _FakeClient(["a.wav", None])
-        chatter = _FakeClient(["c.wav"])
+        chatter = _FakeClient(["c.wav", "c2.wav"])
         text = ("Alpha sentence number one is speaking now today. "
                 "Bravo sentence number two is speaking now today. "
                 "Charlie sentence three is speaking now today.")
@@ -378,7 +378,7 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(reply.text, "stubbed")
 
     def test_version_and_ref_text(self):
-        self.assertEqual(A.VERSION, "5.3.0")
+        self.assertEqual(A.VERSION, "5.3.1")
         words = len(A.QWEN_REF_TEXT.split())
         self.assertTrue(60 <= words <= 85, words)  # ~25-30 s spoken
         self.assertIn("?", A.QWEN_REF_TEXT)

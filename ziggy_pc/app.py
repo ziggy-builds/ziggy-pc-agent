@@ -34,6 +34,7 @@ def load_config() -> dict:
            "update_repo": "ziggy-builds/ziggy-pc-agent",
            "ollama_endpoint": "http://localhost:11434",
            "voice": False, "voice_engine": "auto",
+           "voice_latency": "balanced",
            "always_on_top": True, "skin": "alien",
            "animation": True}
     path = data_dir() / "config.json"
@@ -63,6 +64,45 @@ def _speech_clean(text: str) -> str:
 
 
 _SPEECH_LOCK = threading.Lock()
+
+# Voice latency instrumentation (v5.3.1): last time-to-first-audio
+# and per-engine synth time, persisted for 'voice status' so Cat
+# can relay real numbers instead of "it feels slow".
+_TIMINGS: dict = {"synth_ms": {}}
+_TIMINGS_LOCK = threading.Lock()
+
+
+def _record_timing(**kw) -> None:
+    with _TIMINGS_LOCK:
+        _TIMINGS.update(kw)
+        try:
+            path = data_dir() / "voice_timings.json"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(_TIMINGS), encoding="utf-8")
+        except Exception:
+            pass
+
+
+def _timed_synth(engine: str, fn):
+    def wrapped(text, *args):
+        started = time.time()
+        result = fn(text, *args)
+        ms = int((time.time() - started) * 1000)
+        with _TIMINGS_LOCK:
+            synth = dict(_TIMINGS.get("synth_ms") or {})
+            prev = synth.get(engine)
+            # EMA so one cold load doesn't poison routing forever.
+            synth[engine] = ms if prev is None else int(
+                prev * 0.5 + ms * 0.5)
+            _TIMINGS["synth_ms"] = synth
+        _record_timing()
+        return result
+    return wrapped
+
+
+def _synth_ms(engine: str):
+    with _TIMINGS_LOCK:
+        return (_TIMINGS.get("synth_ms") or {}).get(engine)
 
 
 def _play_wav(wav: str) -> None:
@@ -159,6 +199,7 @@ class _ResidentVoiceClient:
         self.retried = False
         self.last_error = ""
         self.device = ""
+        self.warmed = False
         self._lines = None  # queue of stdout lines from reader thread
         self._log_fh = None
 
@@ -245,9 +286,31 @@ class _ResidentVoiceClient:
         self.device = str(ready.get("device", ""))
         return True
 
+    def warm(self) -> bool:
+        """Load the model now (and run one tiny synth so CUDA/ONNX
+        kernels are hot) instead of inside Cat's next reply."""
+        if self.warmed and self.running:
+            return True   # already hot: never synth on every send
+        with self.lock:
+            if self.dead:
+                return False
+            try:
+                if self.proc is None or self.proc.poll() is not None:
+                    if not self._start():
+                        return False
+            except Exception as exc:
+                self.last_error = str(exc)
+                self.stop()
+                return False
+        # Tiny synth outside the start lock path: synth() re-locks.
+        ok = self.synth("Hi.") is not None
+        self.warmed = ok
+        return ok
+
     def stop(self) -> None:
         """Kill the resident process (frees its VRAM). Not a failure:
         the engine reloads on its next synth."""
+        self.warmed = False
         if self.proc is not None:
             try:
                 self.proc.kill()
@@ -290,6 +353,7 @@ class _ResidentVoiceClient:
                     if reply.get("ok") and os.path.exists(wav) \
                             and os.path.getsize(wav) > 1000:
                         self.retried = False
+                        self.warmed = True
                         return wav
                     raise RuntimeError(_plain_voice_error(
                         str(reply.get("error", "synth failed"))))
@@ -330,6 +394,27 @@ class _QwenClient(_ResidentVoiceClient):
                          error_log="qwen_voice.log", **kwargs)
 
 
+def _kokoro_spec():
+    try:
+        from .agent import kokoro_paths
+    except ImportError:
+        from agent import kokoro_paths
+    py, model, voices = kokoro_paths()
+    return (py, [str(model), str(voices)], model.parent,
+            py.exists() and model.exists() and voices.exists())
+
+
+class _KokoroClient(_ResidentVoiceClient):
+    """Resident Kokoro: the old path spawned Python and reloaded
+    the ONNX model for every sentence (seconds per chunk)."""
+
+    def __init__(self, **kwargs) -> None:
+        kwargs.setdefault("spec_fn", _kokoro_spec)
+        super().__init__("kokoro", "kokoro_server.py",
+                         server_log="kokoro_server.log",
+                         error_log="voice.log", **kwargs)
+
+
 def _make_chatterbox_client() -> _ResidentVoiceClient:
     return _ChatterboxClient()
 
@@ -340,6 +425,7 @@ def _make_qwen_client() -> _ResidentVoiceClient:
 
 _CHATTERBOX = _make_chatterbox_client()
 _QWEN = _make_qwen_client()
+_KOKORO = _KokoroClient()
 # GPU voice engines are mutually exclusive on the 8 GB card.
 _GPU_VOICE_CLIENTS = {"chatterbox": _CHATTERBOX, "qwen": _QWEN}
 
@@ -351,14 +437,45 @@ def _stop_other_gpu_voices(name: str) -> None:
 
 
 def voice_engine_state() -> dict:
-    return {name: client.state()
-            for name, client in _GPU_VOICE_CLIENTS.items()}
+    state = {name: client.state()
+             for name, client in _GPU_VOICE_CLIENTS.items()}
+    state["kokoro"] = _KOKORO.state()
+    return state
+
+
+def prewarm_voice() -> None:
+    """Warm Kokoro + the selected expressive engine in the
+    background. Called at startup (voice on), on Voice toggle,
+    and when Cat sends a message, so model loading overlaps
+    thinking instead of landing after the text appears."""
+    if sys.platform != "win32":
+        return
+    if getattr(prewarm_voice, "_busy", False):
+        return
+    prewarm_voice._busy = True
+    cfg = load_config()
+    engine = str(cfg.get("voice_engine", "auto")).lower()
+
+    def work() -> None:
+        warm = []
+        if _KOKORO.warm():
+            warm.append("kokoro")
+        gpu = {"auto": "chatterbox", "chatterbox": "chatterbox",
+               "qwen": "qwen"}.get(engine)
+        if gpu and _GPU_VOICE_CLIENTS[gpu].warm():
+            warm.append(gpu)
+        if warm:
+            _record_timing(warm=warm)
+        prewarm_voice._busy = False
+
+    threading.Thread(target=work, daemon=True).start()
 
 
 def _reset_voice_client(name: str) -> None:
     """Re-arm an engine after a successful (re)install: a client that
     rested after a failure must not stay dead until app restart."""
-    client = _GPU_VOICE_CLIENTS.get(name)
+    client = _GPU_VOICE_CLIENTS.get(name) or (
+        _KOKORO if name == "kokoro" else None)
     if client is not None:
         client.stop()
         client.dead = False
@@ -367,6 +484,11 @@ def _reset_voice_client(name: str) -> None:
 
 
 def _synth_kokoro(text: str) -> str | None:
+    wav = _KOKORO.synth(text)
+    if wav:
+        return wav
+    # Resident server failed/resting: one-shot subprocess fallback
+    # (slow, but she still talks in af_nova).
     try:
         from .agent import kokoro_paths
     except ImportError:
@@ -389,15 +511,21 @@ def _synth_kokoro(text: str) -> str | None:
     return wav
 
 
-def _speak_sentences(sentences: list[str], synth, play=None) -> int:
+def _speak_sentences(sentences: list[str], synth, play=None,
+                     cancelled=None) -> int:
     """Pipeline: synthesize sentence i+1 while i plays. Returns how many
-    sentences were spoken; caller falls back for the remainder only."""
+    sentences were spoken; caller falls back for the remainder only.
+    cancelled() (barge-in) stops production and playback between
+    chunks; the playing chunk is purged by stop_speech()."""
     import queue as _queue
     ready: _queue.Queue = _queue.Queue(maxsize=2)
     failed: list[bool] = []
 
     def produce() -> None:
         for sentence in sentences:
+            if cancelled is not None and cancelled():
+                ready.put(None)
+                return
             try:
                 wav = synth(sentence)
             except Exception:
@@ -414,6 +542,8 @@ def _speak_sentences(sentences: list[str], synth, play=None) -> int:
     while True:
         wav = ready.get()
         if wav is None:
+            break
+        if cancelled is not None and cancelled():
             break
         (play or _play_wav)(wav)
         spoke += 1
@@ -439,10 +569,20 @@ def _voice_chain(engine: str) -> list[str]:
 def _speak_chain(text: str, engine: str = "auto", mood: str = "idle",
                  female: bool = False, clients: dict | None = None,
                  kokoro_synth=None, piper_fn=None, sapi_fn=None,
-                 play=None) -> str:
+                 play=None, latency: str = "expressive",
+                 cancelled=None, first_audio=None) -> str:
     """Blocking speech with remainder-only fallback (never repeats a
     sentence). Returns the engine that finished the line. Injectable
-    synth/play functions keep routing unit-testable off Windows."""
+    synth/play functions keep routing unit-testable off Windows.
+
+    Latency modes (v5.3.1): fast = Kokoro speaks everything;
+    balanced = Kokoro (resident, instant) speaks the first clause,
+    the expressive engine takes the remainder — same af_nova voice,
+    expression without the wait; expressive = selected engine
+    speaks everything. If measured Chatterbox synth is slow
+    (>3s/chunk EMA) balanced degrades to fast for this reply.
+    first_audio(engine) fires just before the first chunk plays.
+    """
     try:
         from .voice_text import (clean_reply, expressive_text,
                                  mood_temperature, split_sentences,
@@ -455,72 +595,201 @@ def _speak_chain(text: str, engine: str = "auto", mood: str = "idle",
     plain = _speech_clean(text)
     if not plain:
         return "none"
-    for step in _voice_chain(engine):
+    mode = (latency or "expressive").lower()
+    if mode not in ("fast", "balanced", "expressive"):
+        mode = "balanced"
+    chain = _voice_chain(engine)
+    if mode == "fast" and engine not in ("piper", "sapi"):
+        chain = ["kokoro", "piper", "sapi"]
+    if mode == "balanced" and (_synth_ms("chatterbox") or 0) > 3000 \
+            and engine in ("auto", "chatterbox"):
+        chain = ["kokoro", "piper", "sapi"]
+        mode = "fast"
+
+    played = {"done": False}
+
+    def play_tracked(wav, eng):
+        if not played["done"]:
+            played["done"] = True
+            if first_audio is not None:
+                first_audio(eng)
+        (play or _play_wav)(wav)
+
+    # Balanced: instant first clause via Kokoro, expressive rest.
+    if mode == "balanced" and chain[0] in ("chatterbox", "qwen"):
+        chunks = split_sentences(plain, first_limit=64)
+        if chunks:
+            first, rest = chunks[0], " ".join(chunks[1:])
+            synth = _timed_synth("kokoro",
+                                 kokoro_synth or _synth_kokoro)
+            done = _speak_sentences(
+                [first], synth,
+                play=lambda w: play_tracked(w, "kokoro"),
+                cancelled=cancelled)
+            if done and rest:
+                finisher = _speak_chain(
+                    rest, engine=engine, mood=mood, female=female,
+                    clients=clients, kokoro_synth=kokoro_synth,
+                    piper_fn=piper_fn, sapi_fn=sapi_fn, play=play,
+                    latency="expressive", cancelled=cancelled,
+                    first_audio=None if played["done"]
+                    else first_audio)
+                return f"kokoro+{finisher}"
+            if done:
+                return "kokoro"
+            # Kokoro failed: fall through, expressive speaks all.
+
+    for step in chain:
+        if cancelled is not None and cancelled():
+            return "interrupted"
         if step == "qwen":
-            # Base has no emotion tags/instructions: strip tags and
-            # written cues, keep punctuation/spelled laughter. Short
-            # first chunk (~60 chars): no true streaming and possibly
-            # slower-than-realtime synthesis, so first words are cheap
-            # and later sentences synthesize while earlier ones play.
             source = (strip_tags(clean_reply(text)) or plain)[:900]
-            sentences = split_sentences(source, first_limit=60)
+            sentences = split_sentences(source, first_limit=48)
             if sentences:
                 done = _speak_sentences(
                     sentences,
-                    lambda s: clients["qwen"].synth(s),
-                    play=play)
+                    _timed_synth("qwen",
+                                 lambda s_: clients["qwen"].synth(s_)),
+                    play=lambda w: play_tracked(w, "qwen"),
+                    cancelled=cancelled)
                 if done >= len(sentences):
                     return "qwen"
                 plain = " ".join(sentences[done:])
-                text = plain  # remainder only from here on
+                text = plain
         elif step == "chatterbox":
             expressive = expressive_text(clean_reply(text), mood)
-            sentences = split_sentences(expressive)
+            sentences = split_sentences(expressive, first_limit=56)
             temp = mood_temperature(mood)
             if sentences:
                 done = _speak_sentences(
                     sentences,
-                    lambda s: clients["chatterbox"].synth(s, temp),
-                    play=play)
+                    _timed_synth(
+                        "chatterbox",
+                        lambda s_: clients["chatterbox"].synth(
+                            s_, temp)),
+                    play=lambda w: play_tracked(w, "chatterbox"),
+                    cancelled=cancelled)
                 if done >= len(sentences):
                     return "chatterbox"
-                plain = " ".join(strip_tags(s) for s in sentences[done:])
+                plain = " ".join(strip_tags(s_) for s_ in sentences[done:])
                 text = plain
         elif step == "kokoro":
-            sentences = split_sentences(plain)
+            sentences = split_sentences(plain, first_limit=72)
             if sentences:
                 done = _speak_sentences(
-                    sentences, kokoro_synth or _synth_kokoro, play=play)
+                    sentences,
+                    _timed_synth("kokoro",
+                                 kokoro_synth or _synth_kokoro),
+                    play=lambda w: play_tracked(w, "kokoro"),
+                    cancelled=cancelled)
                 if done >= len(sentences):
                     return "kokoro"
                 plain = " ".join(sentences[done:])
                 text = plain
         elif step == "piper":
+            if first_audio is not None and not played["done"]:
+                first_audio("piper")
             if (piper_fn or _speak_piper)(plain, female):
                 return "piper"
         elif step == "sapi":
+            if first_audio is not None and not played["done"]:
+                first_audio("sapi")
             (sapi_fn or _speak_sapi)(plain, female)
             return "sapi"
     return "sapi"
 
 
-def speak(text: str, female: bool = False, mood: str = "idle") -> None:
-    """Speak a reply, sentence-streamed, with engine fallback.
+# --- speech queue with barge-in -----------------------------------------
+# One worker, generation-tagged utterances. A new message (or a new
+# reply) bumps the generation: queued stale speech is dropped and
+# the playing chunk is purged, instead of Nova finishing a backlog
+# of old sentences while Cat waits (the old _SPEECH_LOCK queue).
+_SPEECH_GEN = {"n": 0}
+_SPEECH_QUEUE = None
+_SAPI_PROC = {"proc": None}
 
-    Engine choice: config voice_engine
-    (auto|qwen|chatterbox|kokoro|piper|sapi), set by
-    'voice engine ...'. Auto is Chatterbox-first; Qwen only runs
-    when picked explicitly (see _voice_chain).
-    """
+
+def _speech_worker() -> None:
+    while True:
+        gen, text, female, mood, queued_at = _SPEECH_QUEUE.get()
+        if gen != _SPEECH_GEN["n"]:
+            continue  # stale: Cat already moved on
+        cfg = load_config()
+        engine = str(cfg.get("voice_engine", "auto")).lower()
+        mode = str(cfg.get("voice_latency", "balanced")).lower()
+
+        heard = {"done": False}
+
+        def first_audio(eng, _gen=gen, _at=queued_at, _mode=mode):
+            if _gen == _SPEECH_GEN["n"] and not heard["done"]:
+                heard["done"] = True
+                _record_timing(
+                    ttfa_ms=int((time.time() - _at) * 1000),
+                    engine=eng, mode=_mode)
+
+        try:
+            _speak_chain(
+                text, engine=engine, mood=mood, female=female,
+                latency=mode,
+                cancelled=lambda: gen != _SPEECH_GEN["n"],
+                first_audio=first_audio)
+        except Exception:
+            pass
+
+
+def _ensure_speech_worker() -> None:
+    global _SPEECH_QUEUE
+    if _SPEECH_QUEUE is None:
+        import queue as _queue
+        _SPEECH_QUEUE = _queue.Queue()
+        threading.Thread(target=_speech_worker, daemon=True).start()
+
+
+def stop_speech() -> None:
+    """Barge-in: drop queued speech and purge what's playing."""
+    _SPEECH_GEN["n"] += 1
+    if sys.platform == "win32":
+        try:
+            import winsound
+            winsound.PlaySound(None, winsound.SND_PURGE)
+        except Exception:
+            pass
+    proc = _SAPI_PROC.get("proc")
+    if proc is not None and proc.poll() is None:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+    _SAPI_PROC["proc"] = None
+
+
+def begin_speech() -> int:
+    """Start a new spoken reply: interrupts whatever came before
+    and returns the generation its clauses belong to."""
+    stop_speech()
+    return _SPEECH_GEN["n"]
+
+
+def speak(text: str, female: bool = False, mood: str = "idle",
+          gen: int | None = None) -> None:
+    """Queue speech (a clause or a whole reply). Without gen, this
+    is a new reply and interrupts previous speech; streamed
+    clauses pass their reply's gen so they queue in order."""
     if sys.platform != "win32":
         return
-    engine = str(load_config().get("voice_engine", "auto")).lower()
-
-    def work() -> None:
-        with _SPEECH_LOCK:
-            _speak_chain(text, engine=engine, mood=mood, female=female)
-
-    threading.Thread(target=work, daemon=True).start()
+    plain = _speech_clean(text)
+    if not plain:
+        return
+    # Spoken cap: the bubble keeps the full text; her voice reads
+    # the first ~500 chars instead of monologuing behind it.
+    if len(plain) > 520:
+        cut = plain.rfind(". ", 0, 520)
+        plain = plain[:cut + 1] if cut > 200 else plain[:520]
+        text = plain
+    if gen is None:
+        gen = begin_speech()
+    _ensure_speech_worker()
+    _SPEECH_QUEUE.put((gen, text, female, mood, time.time()))
 
 
 def _speak_piper(text: str, female: bool = False) -> bool:
@@ -566,8 +835,10 @@ def _speak_sapi(text: str, female: bool = False) -> None:
               "$s=New-Object System.Speech.Synthesis.SpeechSynthesizer; "
               + pick + f"$s.Speak('{clean}')")
     try:
-        subprocess.Popen(["powershell", "-NoProfile", "-Command", script],
-                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        _SAPI_PROC["proc"] = subprocess.Popen(
+            ["powershell", "-NoProfile", "-Command", script],
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        _SAPI_PROC["proc"].wait()
     except Exception:
         pass
 
@@ -665,6 +936,8 @@ class ZiggyWindow:
 
         # Bond-coloured greeting (stage from drives.json v2);
         # warm at every stage, never guilt about absence.
+        if self.cfg.get("voice"):
+            prewarm_voice()
         self._say(self.name, self.brain.greeting())
         threading.Thread(target=self._wire_llm, daemon=True).start()
         self._last_chat = __import__("time").time()
@@ -858,11 +1131,14 @@ class ZiggyWindow:
     def _toggle_voice(self) -> None:
         self.cfg["voice"] = not self.cfg["voice"]
         save_config(self.cfg)
+        if not self.cfg["voice"]:
+            stop_speech()
         self._say(self.name, f"Voice {'on' if self.cfg['voice'] else 'off'}.",
-                  mood="happy")
+                  mood="happy", speak_it=False)
         if self.cfg["voice"]:
-            speak("Voice on. I live on your PC now.",
-                  female=(self.name == "Nova"))
+            prewarm_voice()
+            speak("Voice on.", female=(self.name == "Nova"),
+                  mood="happy")
 
     def _autostart(self) -> None:
         if sys.platform != "win32":
@@ -936,7 +1212,8 @@ class ZiggyWindow:
                     lambda e: menu.tk_popup(e.x_root, e.y_root))
 
     def _say(self, who: str, text: str, mood: str = "idle",
-             preview: str | None = None) -> None:
+             preview: str | None = None,
+             speak_it: bool = True) -> None:
         self.bubble.configure(state="normal")
         self.bubble.insert("end", f"{who}: {text}\n")
         if preview:
@@ -952,7 +1229,7 @@ class ZiggyWindow:
         self.bubble.see("end")
         self.mood = mood
         self.mood_until = time.time() + 4.0
-        if who == self.name and self.cfg.get("voice"):
+        if speak_it and who == self.name and self.cfg.get("voice"):
             speak(text, female=(self.name == "Nova"), mood=mood)
 
     def _attach(self) -> None:
@@ -1025,16 +1302,37 @@ class ZiggyWindow:
         self._say("Cat", text)
         self.mood = "think"
         self.mood_until = time.time() + 30
+        # Barge-in + prewarm overlap: stop old speech now, warm
+        # the voice while the brain thinks, stream clauses to
+        # speech as the LLM produces them.
+        gen = begin_speech()
+        voice_on = bool(self.cfg.get("voice"))
+        self.brain.spoken_mode = voice_on
+        if voice_on:
+            prewarm_voice()
+        streamed = {"any": False}
+
+        def sink(clause: str) -> None:
+            if voice_on and clause.strip():
+                streamed["any"] = True
+                speak(clause, female=(self.name == "Nova"),
+                      mood="talk", gen=gen)
 
         def work() -> None:
-            reply = self.brain.handle(text)
-            self.root.after(0, lambda: self._deliver(reply))
+            reply = self.brain.handle(
+                text, on_chunk=sink if voice_on else None)
+            self.root.after(
+                0, lambda: self._deliver(
+                    reply, streamed=streamed["any"], gen=gen))
 
         threading.Thread(target=work, daemon=True).start()
 
-    def _deliver(self, reply: Reply) -> None:
+    def _deliver(self, reply: Reply, streamed: bool = False,
+                 gen: int | None = None) -> None:
+        # Streamed clauses already spoke during generation; the
+        # bubble still gets the full text, voice doesn't repeat it.
         self._say(self.name, reply.text, mood=reply.mood,
-                  preview=reply.preview)
+                  preview=reply.preview, speak_it=not streamed)
         if not reply.action:
             return
         action = reply.action

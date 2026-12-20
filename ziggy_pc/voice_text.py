@@ -155,3 +155,81 @@ def mood_temperature(mood: str) -> float:
     livelier when happy. Chatterbox default is 0.8."""
     return {"happy": 0.9, "talk": 0.85, "idle": 0.8, "blink": 0.8,
             "think": 0.7, "sleep": 0.6}.get(mood, 0.8)
+
+
+class ClauseStreamer:
+    """Turn a token stream into speakable clauses as early as possible.
+
+    Feed LLM tokens as they arrive; each feed returns zero or more
+    clauses ready to synthesize *now*, long before the full reply
+    exists. A clause ends at sentence punctuation, at a comma once
+    enough words have gathered, or at a hard length cap cut on a
+    space. The first clause is deliberately tiny (~40 chars) so
+    time-to-first-audio is dominated by one short synthesis, not by
+    the whole reply.
+    """
+
+    def __init__(self, first_limit: int = 48, limit: int = 140,
+                 comma_min: int = 36) -> None:
+        self.first_limit = first_limit
+        self.limit = limit
+        self.comma_min = comma_min
+        self._buf = ""
+        self._emitted = 0
+
+    @property
+    def emitted(self) -> int:
+        return self._emitted
+
+    def _cap(self) -> int:
+        return self.first_limit if self._emitted == 0 else self.limit
+
+    def feed(self, token: str) -> list[str]:
+        if token:
+            self._buf += token
+        out: list[str] = []
+        while True:
+            clause = self._take()
+            if clause is None:
+                break
+            if clause:
+                out.append(clause)
+                self._emitted += 1
+        return out
+
+    def _take(self) -> str | None:
+        buf = self._buf
+        if not buf.strip():
+            self._buf = ""
+            return None
+        cap = self._cap()
+        # Sentence end: punctuation followed by space (or buffer end
+        # once we already hold a full clause worth).
+        m = re.search(r"[.!?…](?=\s)", buf)
+        if m and m.end() <= cap + 40:
+            self._buf = buf[m.end():].lstrip()
+            return buf[:m.end()].strip()
+        # Comma clause once enough words have gathered.
+        comma_min = min(self.comma_min, cap)
+        idx = buf.find(", ", comma_min)
+        if idx != -1 and idx <= cap:
+            self._buf = buf[idx + 1:].lstrip()
+            return buf[:idx + 1].strip()
+        # Hard cap: cut at last space within the cap.
+        if len(buf) >= cap:
+            cut = buf.rfind(" ", 0, cap)
+            if cut >= cap // 2:
+                self._buf = buf[cut + 1:].lstrip()
+                return buf[:cut].strip()
+            if len(buf) >= cap * 2:  # one giant word: force it out
+                self._buf = buf[cap:].lstrip()
+                return buf[:cap].strip()
+        return None
+
+    def flush(self) -> list[str]:
+        rest = self._buf.strip()
+        self._buf = ""
+        if rest:
+            self._emitted += 1
+            return [rest]
+        return []
