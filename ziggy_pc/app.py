@@ -22,6 +22,7 @@ from .agent import (Brain, Memory, Reply, choose_model, data_dir,
                     ollama_embed, ollama_llm, ollama_models, vision_ask)
 from .presence import (BlinkScheduler, animation_enabled,
                        breathing_offset, face_for, frame_index)
+from .status import STATUS
 
 ROOT = Path(__file__).resolve().parent.parent
 ASSETS = ROOT / "assets"
@@ -86,7 +87,9 @@ def _record_timing(**kw) -> None:
 def _timed_synth(engine: str, fn):
     def wrapped(text, *args):
         started = time.time()
+        STATUS.heartbeat(f"{engine} synthesizing")
         result = fn(text, *args)
+        STATUS.heartbeat(f"{engine} speaking")
         ms = int((time.time() - started) * 1000)
         with _TIMINGS_LOCK:
             synth = dict(_TIMINGS.get("synth_ms") or {})
@@ -738,11 +741,12 @@ def _speech_worker() -> None:
                     engine=eng, mode=_mode)
 
         try:
-            _speak_chain(
-                text, engine=engine, mood=mood, female=female,
-                latency=mode,
-                cancelled=lambda: gen != _SPEECH_GEN["n"],
-                first_audio=first_audio)
+            with STATUS.task("speaking", text.strip()[:60]):
+                _speak_chain(
+                    text, engine=engine, mood=mood, female=female,
+                    latency=mode,
+                    cancelled=lambda: gen != _SPEECH_GEN["n"],
+                    first_audio=first_audio)
         except Exception:
             pass
 
@@ -909,10 +913,25 @@ class ZiggyWindow:
         self.canvas = tk.Canvas(self.root, width=360, height=350, bg=NAVY,
                                 highlightthickness=0)
         self.canvas.pack(fill="x")
+        # Status ring around the avatar: colour = state (v5.3.5).
+        self._ring = self.canvas.create_oval(
+            82, 77, 278, 273, outline="#22c55e", width=4)
         self.sprite = self.canvas.create_image(180, 175, image=self.images.get("idle"))
         self.canvas.bind("<ButtonPress-1>", self._drag_start)
         self.canvas.bind("<B1-Motion>", self._drag_move)
         self.canvas.bind("<Double-Button-1>", lambda e: self._send("help"))
+
+        # Unmissable status pill: Idle vs Thinking/Speaking/
+        # Building/... with spinner + elapsed (v5.3.5).
+        self._status_frame = tk.Frame(self.root, bg="#10233f")
+        self._status_frame.pack(fill="x", padx=10, pady=(0, 8))
+        self._status_label = tk.Label(
+            self._status_frame, text="● Idle", bg="#10233f",
+            fg="#22c55e", font=("Segoe UI", 11, "bold"),
+            anchor="w", padx=10, pady=5)
+        self._status_label.pack(fill="x")
+        self._status_shown = ""
+        self._title_shown = ""
 
         self.bubble = tk.Text(self.root, height=9, wrap="word", bg="#10233f",
                               fg=CREAM, font=("Segoe UI", 10), relief="flat",
@@ -1043,6 +1062,10 @@ class ZiggyWindow:
 
     # -- wiring -------------------------------------------------------------
     def _wire_llm(self) -> None:
+        with STATUS.task("thinking", "connecting local brain"):
+            self._wire_llm_inner()
+
+    def _wire_llm_inner(self) -> None:
         endpoint = self.cfg["ollama_endpoint"]
         if not ollama_alive(endpoint):
             return
@@ -1111,17 +1134,22 @@ class ZiggyWindow:
 
         def work() -> None:
             try:
-                subprocess.run(
-                    ["powershell", "-NoProfile", "-Command", script],
-                    capture_output=True, text=True, timeout=30,
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-                answer = vision_ask(
-                    str(shot),
-                    "Describe this Windows screen for its owner: what app "
-                    "is open, any errors or dialogs, and anything that "
-                    "needs attention. Be brief and specific.",
-                    vision, self.cfg["ollama_endpoint"])
-                self.brain.journal("Looked at the screen")
+                with STATUS.task("thinking",
+                                 "looking at your screen"):
+                    subprocess.run(
+                        ["powershell", "-NoProfile", "-Command",
+                         script],
+                        capture_output=True, text=True, timeout=30,
+                        creationflags=getattr(
+                            subprocess, "CREATE_NO_WINDOW", 0))
+                    answer = vision_ask(
+                        str(shot),
+                        "Describe this Windows screen for its "
+                        "owner: what app is open, any errors or "
+                        "dialogs, and anything that needs "
+                        "attention. Be brief and specific.",
+                        vision, self.cfg["ollama_endpoint"])
+                    self.brain.journal("Looked at the screen")
             except Exception as exc:
                 answer = f"Couldn't look: {exc}"
             self.root.after(0, lambda: self._say(
@@ -1255,7 +1283,14 @@ class ZiggyWindow:
         self._say(self.name, "Reading it…", mood="think")
 
         def work() -> None:
-            reply = self.brain.attach(path)
+            try:
+                reply = self.brain.attach(path)
+            except Exception as exc:
+                STATUS.flash_error(f"reading file: {exc}")
+                self.root.after(0, lambda: self._say(
+                    self.name, f"Couldn't read that: {exc}",
+                    mood="think"))
+                return
             self.root.after(0, lambda: self._deliver(reply))
 
         threading.Thread(target=work, daemon=True).start()
@@ -1279,10 +1314,12 @@ class ZiggyWindow:
 
         def work() -> None:
             try:
-                proc = subprocess.run(
-                    ["powershell", "-NoProfile", "-Command", script],
-                    capture_output=True, text=True, timeout=25,
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                with STATUS.task("listening", "speak now"):
+                    proc = subprocess.run(
+                        ["powershell", "-NoProfile", "-Command", script],
+                        capture_output=True, text=True, timeout=25,
+                        creationflags=getattr(
+                            subprocess, "CREATE_NO_WINDOW", 0))
                 heard = (proc.stdout or "").strip().splitlines()
                 heard = heard[-1].strip() if heard else ""
             except Exception as exc:
@@ -1335,10 +1372,17 @@ class ZiggyWindow:
                       mood="talk", gen=gen, sent_at=sent_at)
 
         def work() -> None:
-            reply = self.brain.handle(
-                text, on_chunk=sink if voice_on else None,
-                cancelled=lambda: seq != getattr(
-                    self, "_send_seq", seq))
+            try:
+                reply = self.brain.handle(
+                    text, on_chunk=sink if voice_on else None,
+                    cancelled=lambda: seq != getattr(
+                        self, "_send_seq", seq))
+            except Exception as exc:
+                STATUS.flash_error(f"reply failed: {exc}")
+                self.root.after(0, lambda: self._say(
+                    self.name, f"That blew up on my side: {exc}",
+                    mood="think"))
+                return
             if seq != getattr(self, "_send_seq", seq):
                 return  # Cat already sent the next message
             self.root.after(
@@ -1385,8 +1429,12 @@ class ZiggyWindow:
                       else "Clipboard is empty (or holds a picture).",
                       mood="idle")
             return
-        if reply.confirm and not messagebox.askyesno(
-                "Ziggy PC", f"{action['label']} — go?"):
+        confirmed = True
+        if reply.confirm:
+            with STATUS.task("waiting", action.get("label", "")):
+                confirmed = messagebox.askyesno(
+                    "Ziggy PC", f"{action['label']} — go?")
+        if reply.confirm and not confirmed:
             # Self-improvement loop: a declined stage is journaled
             # and the stage stays exactly where it was (v5.2.0).
             if kind in ("upgrade_clone", "upgrade_install",
@@ -1518,7 +1566,27 @@ class ZiggyWindow:
         bob = breathing_offset(
             now, getattr(mind, "arousal", 0.3)) if animated else 0.0
         self.canvas.coords(self.sprite, 180, 175 + bob)
+        self._update_status(now)
         self.root.after(90 if animated else 500, self._animate)
+
+    def _update_status(self, now: float) -> None:
+        """Pill + avatar ring + window title from the tracker.
+        Spinner frame advances with time; waiting pulses."""
+        snap = STATUS.snapshot(now)
+        text, color = STATUS.pill_text(
+            now, frame=int(now * 4))
+        if text != self._status_shown:
+            self._status_shown = text
+            self._status_label.configure(text=text, fg=color)
+        active = snap["state"] != "idle"
+        pulse = active and int(now * 2) % 2 == 0
+        self.canvas.itemconfigure(
+            self._ring, outline=color,
+            width=6 if pulse else 4 if active else 3)
+        title = f"{self.name} PC {snap['title']}"
+        if title != self._title_shown:
+            self._title_shown = title
+            self.root.title(title)
 
     def _drag_start(self, event) -> None:
         self._drag = (event.x_root - self.root.winfo_x(),

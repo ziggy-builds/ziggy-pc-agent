@@ -411,3 +411,20 @@ searches a deeper pool (10/area) so runners-up exist. "we already
 did these give new options" fell to generic chat; it now reruns
 excluding the previous shortlist and presents NEW options only —
 or says honestly that nothing new clears the bar.
+
+### v5.3.5: working/idle status indicator
+
+Cat: "i need a way to tell when its working or just idle." A
+status pill under the avatar now always shows the state — Idle
+(green), Thinking, Speaking, Listening, Building in Blender,
+Searching GitHub, Installing, Cloning, Desktop action, Waiting
+for your confirm, Error — with an animated spinner, elapsed
+timer and current task. The avatar ring glows the state colour
+and the window title reads `[Idle]` or `[Working: …]`. Every
+long operation (LLM stream, speech, Blender builds, clones,
+installs, searches, desktop tasks, check-ins, self-test) runs
+inside the state machine with try/finally reset; tasks stack by
+priority (waiting/error win). A heartbeat watchdog flips the
+pill to ⚠ Stalled with the last step if progress signals stop.
+Say `status` (or "are you working") for state + elapsed + last
+finished/logged action.

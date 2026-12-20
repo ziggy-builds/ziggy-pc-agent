@@ -29,6 +29,7 @@ try:
     from .proactive import ProactiveCheckins
     from .self_upgrade import SelfUpgradeLoop
     from . import proof as _proof
+    from .status import STATUS
 except ImportError:  # direct script use
     from mind import (ABOUT_CAT_BUDGET, NOTES_BUDGET, Mind,
                       facet_for, in_quiet_hours, next_daily,
@@ -38,9 +39,10 @@ except ImportError:  # direct script use
     from proactive import ProactiveCheckins
     from self_upgrade import SelfUpgradeLoop
     import proof as _proof
+    from status import STATUS
 
 APP_NAME = "ZiggyPC"
-VERSION = "5.3.4"
+VERSION = "5.3.5"
 
 KNOWN_APPS = {
     "notepad": "notepad.exe", "calculator": "calc.exe", "paint": "mspaint.exe",
@@ -306,6 +308,11 @@ def make_blender_script(kind: str, out_dir: Path | None = None,
 
 
 def github_search(query: str, limit: int = 5) -> list[dict]:
+    with STATUS.task("searching", query[:60]):
+        return _github_search_inner(query, limit)
+
+
+def _github_search_inner(query: str, limit: int = 5) -> list[dict]:
     url = ("https://api.github.com/search/repositories?q="
            + urllib.parse.quote(query) + f"&per_page={limit}&sort=stars")
     req = urllib.request.Request(url, headers={
@@ -798,7 +805,9 @@ class Brain:
         excluded |= {str(n).lower() for n in (exclude_extra or [])}
         candidates: list[dict] = []
         failures = 0
-        for spec in SELF_UPGRADE_AREAS:
+        with STATUS.task("searching", "upgrades for me"):
+         for spec in SELF_UPGRADE_AREAS:
+            STATUS.heartbeat(spec["area"])
             try:
                 # Deeper pool than the old 4/area: after excluding
                 # integrated/cloned/previous picks, runners-up
@@ -1503,7 +1512,9 @@ class Brain:
 
     # -- main ---------------------------------------------------------------
     def attach(self, path: str) -> Reply:
-        reply = self._attach_inner(path)
+        with STATUS.task("thinking",
+                         f"reading {Path(path).name}"):
+            reply = self._attach_inner(path)
         self.mind.touch(f"[sent {Path(path).name}]")
         self.mind.sessions.append("user",
                                   f"[sent {Path(path).name}]")
@@ -1770,6 +1781,10 @@ class Brain:
                     "image": image["path"]})
 
     def _prove_it(self) -> Reply:
+        with STATUS.task("testing", "prove it"):
+            return self._prove_it_inner()
+
+    def _prove_it_inner(self) -> Reply:
         """Live self-test with artifacts. Every line is a real
         check that just ran; skips say why."""
         stamp = time.strftime("%Y%m%d-%H%M%S")
@@ -2086,6 +2101,10 @@ class Brain:
         happen here on the GUI's worker thread (the tick timer,
         or Cat's own "check now"), never on the window thread.
         force=True is Cat's "check now"."""
+        with STATUS.task("checking", "Primal Frontier / store"):
+            return self._tick_proactive_inner(now, force)
+
+    def _tick_proactive_inner(self, now, force):
         messages = self.proactive.tick(
             now=now, mood_label=self.mind.mood_label(),
             drives=dict(self.mind.drives),
@@ -2099,6 +2118,22 @@ class Brain:
             replies.append(Reply(message["text"],
                                  mood=message["mood"]))
         return replies
+
+    def _status_reply(self) -> str:
+        """Working-or-idle, from the tracker + activity log."""
+        line = STATUS.describe()
+        entries = self.activity.entries(1)
+        if entries:
+            e = entries[-1]
+            stamp = time.strftime(
+                "%H:%M", time.localtime(e.get("at", 0)))
+            line += (f"\nLast logged action: "
+                     f"{'✅' if e.get('ok') else '❌'} "
+                     f"{e.get('action', '?')}"
+                     + (f" — {e['detail']}" if e.get("detail")
+                        else "")
+                     + f" ({stamp}). “activity” shows the log.")
+        return line
 
     def _animation_route(self, t: str) -> Reply:
         """Animated presence toggle (v5.3.0), persisted in
@@ -2439,8 +2474,19 @@ class Brain:
         if text.strip():
             self.mind.touch(text.strip())
             self.proactive.note_interaction()
-        reply = self._handle(text, on_chunk=on_chunk,
-                             cancelled=cancelled)
+        # Visible status (v5.3.5): every message is a Thinking
+        # task on the pill; searches/builds inside outrank it.
+        # Plain "status" must not show itself as thinking.
+        label = " ".join(text.strip().split())[:60]
+        if label.lower().strip(" .!?") in (
+                "status", "are you working", "are you busy",
+                "are you idle", "what are you doing"):
+            reply = self._handle(text, on_chunk=on_chunk,
+                                 cancelled=cancelled)
+        else:
+            with STATUS.task("thinking", label or "your message"):
+                reply = self._handle(text, on_chunk=on_chunk,
+                                     cancelled=cancelled)
         # Proof guard: no bracket fake-UI, no unbacked past-tense
         # action claims, no invented render progress.
         job = _proof.read_job(self._job_path) or {}
@@ -2503,6 +2549,7 @@ class Brain:
                 "• “find a picture of a car” — real Chrome image search\n"
                 "• “stop the game, time to work” — work mode, direct tone\n"
                 "• “new options” after an upgrade list — fresh picks, excluding what's already integrated/cloned\n"
+                "• “status” — am I working or idle? (the pill under my picture always shows it too)\n"
                 "• “prove it” / “self test” — live checks (file, Blender cube render, desktop, voice, memory) with proof files\n"
                 "• 👁 Look button: I describe your screen (local vision)\n"
                 "• “install desktop hands” — real clicks/typing in your apps (asks first, headless by default)\n"
@@ -2519,6 +2566,11 @@ class Brain:
         if t in ("hi", "hello", "hey", "yo", "hello ziggy", "hi ziggy",
                  "hi nova", "hello nova", "hey nova"):
             return Reply(self.greeting(), mood="happy")
+
+        if t in ("status", "are you working", "are you busy",
+                 "are you idle", "what are you doing",
+                 "working or idle", "are you doing anything"):
+            return Reply(self._status_reply(), mood="idle")
 
         if t in ("animation off", "animation on",
                  "animation status", "reduced motion"):
@@ -3685,6 +3737,7 @@ def ollama_llm(model: str = "llama3.2",
                     continue
                 token = (data.get("message") or {}).get("content")
                 if token:
+                    STATUS.heartbeat("brain streaming")
                     yield token
                 if data.get("done"):
                     break
@@ -3862,23 +3915,35 @@ def execute_action(action: dict, memory: Memory,
                    upgrade_loop=None, brain=None) -> Reply | None:
     """Confirmed-action entry: logs every real action to the
     activity log (proof-of-work) with its artifact."""
-    result = _execute_action_inner(
+    kind = action.get("kind", "")
+    state = (
+        "building" if kind in ("blender_build", "blender_freeform",
+                               "render_anim", "hunyuan") else
+        "cloning" if kind in ("git_clone", "git_clone_batch",
+                              "upgrade_clone") else
+        "installing" if kind.startswith("install") or kind in (
+            "tool_install", "desktop_install", "upgrade_install",
+            "upgrade_brain", "self_update") else
+        "desktop" if kind in ("desktop_step", "desktop_plan") else
+        "working")
+    with STATUS.task(state, action.get("label") or kind):
+        result = _execute_action_inner(
         action, memory, desktop=desktop, embedder=embedder,
         upgrade_loop=upgrade_loop, brain=brain)
-    if result is not None:
-        log = brain.activity if brain is not None else \
-            _proof.ActivityLog(data_dir() / "activity.jsonl")
-        artifact = result.preview
-        if not artifact and result.action:
-            artifact = result.action.get("target")
-        failed = result.mood == "think" and any(
-            w in result.text.lower() for w in
-            ("failed", "error", "blocked", "isn't installed",
-             "couldn't"))
-        log.append(action.get("kind", "?"),
-                   action.get("label", ""), artifact,
-                   ok=not failed)
-    return result
+        if result is not None:
+            log = brain.activity if brain is not None else \
+                _proof.ActivityLog(data_dir() / "activity.jsonl")
+            artifact = result.preview
+            if not artifact and result.action:
+                artifact = result.action.get("target")
+            failed = result.mood == "think" and any(
+                w in result.text.lower() for w in
+                ("failed", "error", "blocked", "isn't installed",
+                 "couldn't"))
+            log.append(action.get("kind", "?"),
+                       action.get("label", ""), artifact,
+                       ok=not failed)
+        return result
 
 
 def _execute_action_inner(action: dict, memory: Memory,
@@ -4372,6 +4437,11 @@ import urllib.parse
 
 
 def web_search(query: str, limit: int = 6) -> list[dict]:
+    with STATUS.task("searching", f"web: {query[:50]}"):
+        return _web_search_inner(query, limit)
+
+
+def _web_search_inner(query: str, limit: int = 6) -> list[dict]:
     """DuckDuckGo lite search, zero dependencies."""
     url = "https://lite.duckduckgo.com/lite/?q=" + \
         urllib.parse.quote_plus(query)
