@@ -281,7 +281,7 @@ class LatencyCommandTests(unittest.TestCase):
         self.assertIn("Warm engines: kokoro, chatterbox", status)
 
     def test_version(self):
-        self.assertEqual(A.VERSION, "5.3.5")
+        self.assertEqual(A.VERSION, "5.3.6")
 
 
 if __name__ == "__main__":

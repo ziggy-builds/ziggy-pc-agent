@@ -428,3 +428,22 @@ priority (waiting/error win). A heartbeat watchdog flips the
 pill to ⚠ Stalled with the last step if progress signals stop.
 Say `status` (or "are you working") for state + elapsed + last
 finished/logged action.
+
+### v5.3.6: memory recall reads every store
+
+Cat: "what do you remember about our chats?" Nova: "Nothing
+saved yet." False — that route checked only explicit
+"remember that" notes while the session log, journal, opinions
+and bond sat full. Generic memory questions ("what do you
+remember about our chats/me", "recall our chats", "what have
+we talked about", "memory") now return a grouped summary from
+all stores: auto-saved chat count/span + recent topics, pinned
+notes, journal highlights, settled opinions, bond/mood/drive,
+last logged action, memvid status — with honest gaps (no
+pinned notes, no session log). A genuinely fresh install says
+so specifically (opinions are seeded canon, not memories) and
+what she will remember. Specific topics ("what do you
+remember about hatchling") route to topic recall. Every
+exchange auto-saves to sessions.jsonl (verified; attach too)
+plus a once-a-day journal chat marker. Claim guard now
+preserves line breaks in multi-line replies.

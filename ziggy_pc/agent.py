@@ -42,7 +42,7 @@ except ImportError:  # direct script use
     from status import STATUS
 
 APP_NAME = "ZiggyPC"
-VERSION = "5.3.5"
+VERSION = "5.3.6"
 
 KNOWN_APPS = {
     "notepad": "notepad.exe", "calculator": "calc.exe", "paint": "mspaint.exe",
@@ -581,6 +581,35 @@ def _picture_query(t: str):
     kind = "video" if m.group(1).startswith("video") else "image"
     query = re.sub(r"^(a|an|the)\s+", "", m.group(2).strip())
     return (kind, query) if query else None
+
+
+def _is_memory_summary_intent(t: str) -> bool:
+    """Generic memory questions -> summary of ALL her stores.
+
+    "what do you remember about our chats?" used to check only
+    explicit "remember that" notes and answer "Nothing saved
+    yet" while sessions/journal/opinions/bond sat full. Specific
+    topics ("what do you remember about hatchling") are NOT
+    summary intent — they fall through to topic recall."""
+    if t in ("memory", "your memory", "show memory",
+             "show your memory", "what do you remember",
+             "do you remember me", "recall our chats",
+             "recall our conversations"):
+        return True
+    if re.match(r"(?:what|how much) do you remember"
+                r"(?: about (?:our (?:chats?|conversations?|talks?)"
+                r"|me|us|talking(?: to me)?))?$", t):
+        return True
+    if re.match(r"(?:recall|summarize|summarise|sum up)"
+                r" (?:our|the) (?:chats?|conversations?|talks?)$", t):
+        return True
+    if re.match(r"what have we (?:talked|chatted|discussed)"
+                r"(?: about)?$", t):
+        return True
+    if re.match(r"what do you know about"
+                r" (?:me|us|our (?:chats?|conversations?))$", t):
+        return True
+    return False
 
 
 class Brain:
@@ -1519,6 +1548,7 @@ class Brain:
         self.mind.sessions.append("user",
                                   f"[sent {Path(path).name}]")
         self.mind.sessions.append("assistant", reply.text)
+        self._journal_chat_marker()
         return reply
 
     def _attach_inner(self, path: str) -> Reply:
@@ -2052,6 +2082,139 @@ class Brain:
                       or getattr(result, "mood", "") == "happy"):
             self.note_build_finished(label, ok=not failed)
 
+    def _journal_lines(self, limit: int = 5) -> list[str]:
+        """Recent diary highlights (newest last), echoes excluded."""
+        out: list[str] = []
+        try:
+            folder = data_dir() / "journal"
+            for day in sorted(folder.glob("*.md"))[-3:]:
+                for line in day.read_text(
+                        encoding="utf-8").splitlines():
+                    clean = re.sub(r"^-\s*\d{2}:\d{2}\s*", "",
+                                   line.strip())
+                    if not clean or clean.startswith(
+                            ("Remembered:", "Idle thought:",
+                             "Chat session with Cat")):
+                        continue
+                    out.append(f"({day.stem}) {clean}")
+        except Exception:
+            pass
+        return out[-limit:]
+
+    def _journal_chat_marker(self) -> None:
+        """Once-a-day journal trace that chatting happened.
+
+        Exchanges themselves auto-save to sessions.jsonl (handle/
+        attach append both sides); the journal is the event diary,
+        so it gets one marker a day, not a flood of chat lines."""
+        try:
+            day = data_dir() / "journal" / (
+                time.strftime("%Y-%m-%d") + ".md")
+            if day.exists() and "Chat session with Cat" in \
+                    day.read_text(encoding="utf-8"):
+                return
+        except Exception:
+            pass
+        self.journal("Chat session with Cat "
+                     "(exchanges auto-saved to session log)")
+
+    def _memory_summary(self) -> str:
+        """Grouped, honest summary from every store she has.
+
+        The v5.3.5 bug: this question checked only explicit
+        "remember that" notes, so a full session log, journal,
+        opinions and bond still answered "Nothing saved yet"."""
+        entries = self.mind.sessions.entries()
+        notes = self.memory.notes
+        journal = self._journal_lines()
+        activity = self.activity.entries(1)
+        if not entries and not notes and not journal \
+                and not activity:
+            return ("Honest answer: this install is fresh — no "
+                    "chats, notes, journal entries or logged "
+                    "actions saved on this PC yet. My opinions "
+                    "are seeded canon, not memories of you. "
+                    "From here I auto-save every exchange to my "
+                    "session log, keep a daily journal, and "
+                    "“remember that …” pins a note. Ask me "
+                    "again after we've talked and I'll have a "
+                    "real answer.")
+        user_msgs = [e["text"].strip() for e in entries
+                     if e.get("role") == "user"]
+        lines = ["Plenty — here's the real picture from my "
+                 "stores, not just pinned notes:"]
+        if entries:
+            span = ""
+            first = str(entries[0].get("ts", ""))[:10]
+            last = str(entries[-1].get("ts", ""))[:10]
+            if first and last:
+                span = (f", {first}" if first == last
+                        else f", {first} to {last}")
+            lines.append(
+                f"💬 Chats: {len(entries)} messages auto-saved"
+                f"{span} ({self.mind.interactions} interactions "
+                "counted). Every exchange saves itself — you "
+                "don't have to say “remember that”.")
+            skip = ("help", "status", "memory", "mood", "drives",
+                    "journal", "activity", "prove it", "commands")
+            topics, seen = [], set()
+            for msg in reversed(user_msgs):
+                clean = " ".join(msg.split())
+                low = clean.lower().strip(" .!?")
+                if len(clean) < 12 or low in skip \
+                        or _is_memory_summary_intent(low) \
+                        or low in seen:
+                    continue
+                seen.add(low)
+                topics.append(clean[:90])
+                if len(topics) >= 5:
+                    break
+            if topics:
+                lines.append("Recent things from you:")
+                lines += [f"• {t}" for t in reversed(topics)]
+        else:
+            lines.append("💬 Chats: no session log yet — "
+                         "that's a real gap.")
+        if notes:
+            lines.append(f"📌 Pinned notes ({len(notes)}):")
+            lines += [f"• {n['text']}" for n in notes[-5:]]
+        else:
+            lines.append("📌 Pinned notes: none yet — "
+                         "“remember that …” adds one.")
+        if journal:
+            lines.append("📓 Journal highlights:")
+            lines += [f"• {j}" for j in journal]
+        opinions = self.mind.opinions.items
+        if opinions:
+            topics = ", ".join(o["topic"]
+                               for o in opinions[:4])
+            lines.append(
+                f"🧠 Opinions: {len(opinions)} settled "
+                f"(some seeded canon; yours stick when you "
+                f"change my mind) — e.g. {topics}.")
+        lines.append(
+            f"💜 Us: bond is {self.mind.bond_stage()} "
+            f"({self.mind.bond:.0%}), mood "
+            f"{self.mind.mood_label()}, strongest drive "
+            f"{self.mind.dominant()}.")
+        if activity:
+            e = activity[-1]
+            stamp = time.strftime(
+                "%m-%d %H:%M", time.localtime(e.get("at", 0)))
+            lines.append(
+                f"🛠 Last logged action: {e.get('action', '?')}"
+                + (f" — {e['detail']}" if e.get("detail")
+                   else "") + f" ({stamp}).")
+        try:
+            if self._memvid_index().available():
+                lines.append("🗄 Memvid long-term index is "
+                             "installed over notes + journal.")
+        except Exception:
+            pass
+        lines.append("Ask “recall <topic>” to dig into "
+                     "anything specific.")
+        return "\n".join(lines)
+
     def _extra_recall(self, query: str, exclude=()) -> list[str]:
         """Journal + session-log hits (simple scan, deduped)."""
         qt = tokens(query)
@@ -2507,8 +2670,12 @@ class Brain:
                                 reply.text.strip().lower())
         self._last_reply_text = normalized
         if text.strip():
+            # Auto-save: every exchange lands in the session log
+            # (not only explicit "remember that"), plus a
+            # once-a-day journal marker.
             self.mind.sessions.append("user", text.strip())
             self.mind.sessions.append("assistant", reply.text)
+            self._journal_chat_marker()
         return reply
 
     def _handle(self, text: str, on_chunk=None,
@@ -2668,12 +2835,8 @@ class Brain:
                                  str(self.memory.path))
             return Reply(f"Saved to my memory on this PC: “{note}”",
                          mood="happy")
-        if "what do you remember" in t or t == "memory":
-            if not self.memory.notes:
-                return Reply("Nothing saved yet. Say “remember that …”.",
-                             mood="idle")
-            lines = "\n".join(f"• {n['text']}" for n in self.memory.notes[-10:])
-            return Reply("Here's what I remember:\n" + lines, mood="idle")
+        if _is_memory_summary_intent(t):
+            return Reply(self._memory_summary(), mood="happy")
         if t in ("forget everything", "clear memory"):
             self.memory.notes.clear()
             self.memory.save()
@@ -3149,7 +3312,8 @@ class Brain:
             return self._memvid_rebuild_reply()
 
         m = re.match(r"(?:recall|what did we decide about|"
-                     r"what do you know about) (.+)", t)
+                     r"what do you know about|"
+                     r"what do you remember about) (.+)", t)
         if m:
             query = raw[m.start(1):].strip(" ?")
             qvec = None

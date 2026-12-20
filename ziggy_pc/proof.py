@@ -133,9 +133,15 @@ def guard_claims(text: str, recent: set[str],
     """Past-tense action claims need a matching recent activity
     entry; progress claims need a running job. Unbacked claim
     sentences are replaced with an honest not-done line."""
-    sentences = re.split(r"(?<=[.!?])\s+", text)
+    # Keep original separators so multi-line replies (lists,
+    # memory summaries) keep their line breaks.
+    parts = re.split(r"(?<=[.!?])(\s+)", text)
+    sentences = parts[::2]
+    separators = parts[1::2]
     out = []
-    for sentence in sentences:
+    for i, sentence in enumerate(sentences):
+        if i:
+            out.append(separators[i - 1])
         m = _CLAIM_RE.search(sentence)
         if m and not (_CLAIMS[m.group(1).lower()] & recent):
             out.append(
@@ -152,7 +158,7 @@ def guard_claims(text: str, recent: set[str],
                 "reports the real job state.")
             continue
         out.append(sentence)
-    return " ".join(out).strip()
+    return "".join(out).strip()
 
 
 # --------------------------------------------------- blueprint spec
