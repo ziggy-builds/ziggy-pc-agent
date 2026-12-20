@@ -25,7 +25,7 @@ except ImportError:  # direct script use
     from mind import Mind, facet_for
 
 APP_NAME = "ZiggyPC"
-VERSION = "4.6.1"
+VERSION = "4.6.2"
 
 KNOWN_APPS = {
     "notepad": "notepad.exe", "calculator": "calc.exe", "paint": "mspaint.exe",

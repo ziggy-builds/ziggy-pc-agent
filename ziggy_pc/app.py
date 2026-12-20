@@ -46,7 +46,22 @@ def save_config(cfg: dict) -> None:
     path.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
 
 
+def _speech_clean(text: str) -> str:
+    """Strip anything a voice would read aloud literally."""
+    import re as _re
+    text = _re.sub(r"\*[^*]*\*", "", text)          # *actions*
+    text = _re.sub(r"\([^)]*\)", "", text)          # (asides)
+    text = _re.sub(r"[*#`_~>|\\[\]{}]", "", text)   # markdown
+    text = _re.sub(r"[^\w\s.,?!'’\-]", "", text)    # emoji/symbols
+    text = text.replace("...", ". ").replace("..", ".")
+    text = _re.sub(r"\s+", " ", text).strip()
+    return text[:400]
+
+
 def speak(text: str, female: bool = False) -> None:
+    text = _speech_clean(text)
+    if not text:
+        return
     """Piper neural voice if installed, else Windows SAPI."""
     if sys.platform != "win32":
         return
