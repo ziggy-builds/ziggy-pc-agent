@@ -379,7 +379,7 @@ class MigrationTests(PersonalityBase):
         self.assertTrue((self.home / "opinions.json").exists())
 
     def test_version_is_5(self):
-        self.assertEqual(VERSION, "5.2.0")
+        self.assertEqual(VERSION, "5.3.0")
 
 
 if __name__ == "__main__":

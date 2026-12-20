@@ -327,3 +327,15 @@ gate is an import/state smoke test (`"upgrade_run_unit_tests": true`
 in config also runs her unit suite), and the loop installs an
 upgrade alongside her — wiring it into her brain stays a deliberate
 code change. Full detail: `docs/self-improvement.md`.
+
+### v5.3.0: animated alien presence — breathing, blinking, mood faces
+
+Irregular blinks (2.5–6s, occasional double), slow breathing bob,
+and expression faces driven by her drives/mood (sleepy in quiet
+hours or drained, happy on positive valence, thoughtful when
+aroused-negative), over the alien idle/talk frame packs; human
+Nova/Ziggy skins keep their fallbacks, animation pauses minimized.
+**"animation off/on"** / **"animation status"** is the
+reduced-motion switch, persisted in config. Sprites stay 2D
+expression art — timing, not lip-sync. Full detail:
+`docs/animated-presence.md`.

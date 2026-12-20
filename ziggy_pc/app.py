@@ -20,6 +20,8 @@ from tkinter import messagebox
 from .agent import (Brain, Memory, Reply, choose_model, data_dir,
                     execute_action, find_blender, find_git, ollama_alive,
                     ollama_embed, ollama_llm, ollama_models, vision_ask)
+from .presence import (BlinkScheduler, animation_enabled,
+                       breathing_offset, face_for, frame_index)
 
 ROOT = Path(__file__).resolve().parent.parent
 ASSETS = ROOT / "assets"
@@ -32,7 +34,8 @@ def load_config() -> dict:
            "update_repo": "ziggy-builds/ziggy-pc-agent",
            "ollama_endpoint": "http://localhost:11434",
            "voice": False, "voice_engine": "auto",
-           "always_on_top": True, "skin": "alien"}
+           "always_on_top": True, "skin": "alien",
+           "animation": True}
     path = data_dir() / "config.json"
     try:
         cfg.update(json.loads(path.read_text(encoding="utf-8")))
@@ -578,6 +581,7 @@ class ZiggyWindow:
         self.brain.proactive.note_startup()
         self.mood = "idle"
         self.mood_until = 0.0
+        self._blinks = BlinkScheduler(start=time.time())
         self._drag = (0, 0)
         self._previews = []
 
@@ -1154,19 +1158,48 @@ class ZiggyWindow:
 
     # -- animation / dragging ------------------------------------------------
     def _animate(self) -> None:
+        """Animated presence (v5.3.0): irregular blinks, slow
+        breathing, mood faces from her drives; talk/idle frame
+        packs per skin; reduced-motion opt-out; pauses minimized."""
         now = time.time()
-        state = self.mood if now < self.mood_until else "idle"
-        if state == "idle" and int(now * 2) % 9 == 0:
+        try:
+            minimized = self.root.state() == "iconic"
+        except Exception:
+            minimized = False
+        if minimized:
+            self.root.after(500, self._animate)
+            return
+        animated = animation_enabled(self.cfg)
+        reply_mood = self.mood if now < self.mood_until else "idle"
+        mind = getattr(self.brain, "mind", None)
+        hour = time.localtime(now).tm_hour
+        state = face_for(
+            reply_mood,
+            valence=getattr(mind, "valence", 0.0),
+            arousal=getattr(mind, "arousal", 0.3),
+            energy=(mind.drives.get("energy", 0.6)
+                    if mind is not None else 0.6),
+            quiet_hours=hour >= 23 or hour < 8,
+            idle_seconds=now - getattr(self, "_last_chat", now))
+        if animated and state in ("idle", "happy") \
+                and self._blinks.update(now):
             state = "blink"
-        if self.cfg.get("skin") in ("nova", "alien") and state in self.anim:
+        if animated and self.cfg.get("skin") in ("nova", "alien") \
+                and state in self.anim:
             frames = self.anim[state]
-            img = frames[int(now * 10) % len(frames)]
+            fps = 12 if state == "talk" else 8
+            img = frames[frame_index(now, len(frames), fps)]
             self.canvas.itemconfigure(self.sprite, image=img)
         elif state in self.images:
-            self.canvas.itemconfigure(self.sprite, image=self.images[state])
-        bob = math.sin(now * 2.2) * 5
-        self.canvas.coords(self.sprite, 180, 105 + bob)
-        self.root.after(90, self._animate)
+            self.canvas.itemconfigure(self.sprite,
+                                      image=self.images[state])
+        elif "idle" in self.images:
+            self.canvas.itemconfigure(self.sprite,
+                                      image=self.images["idle"])
+        bob = breathing_offset(
+            now, getattr(mind, "arousal", 0.3)) if animated else 0.0
+        self.canvas.coords(self.sprite, 180, 175 + bob)
+        self.root.after(90 if animated else 500, self._animate)
 
     def _drag_start(self, event) -> None:
         self._drag = (event.x_root - self.root.winfo_x(),

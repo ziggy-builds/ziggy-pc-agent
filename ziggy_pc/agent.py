@@ -38,7 +38,7 @@ except ImportError:  # direct script use
     from self_upgrade import SelfUpgradeLoop
 
 APP_NAME = "ZiggyPC"
-VERSION = "5.2.0"
+VERSION = "5.3.0"
 
 KNOWN_APPS = {
     "notepad": "notepad.exe", "calculator": "calc.exe", "paint": "mspaint.exe",
@@ -1610,6 +1610,38 @@ class Brain:
                                  mood=message["mood"]))
         return replies
 
+    def _animation_route(self, t: str) -> Reply:
+        """Animated presence toggle (v5.3.0), persisted in
+        config.json; the window reads the same config dict."""
+        if t == "animation status":
+            on = self.config.get("animation", True) is not False
+            return Reply(
+                "Animation is " + ("on — breathing, blinking, "
+                "mood faces." if on else
+                "off — still portrait, reduced motion."),
+                mood="idle")
+        on = t == "animation on"
+        self.config["animation"] = on
+        try:
+            folder = data_dir()
+            folder.mkdir(parents=True, exist_ok=True)
+            path = folder / "config.json"
+            saved = {}
+            try:
+                saved = json.loads(path.read_text(encoding="utf-8"))
+            except Exception:
+                saved = {}
+            saved.update(self.config)
+            path.write_text(json.dumps(saved, indent=2),
+                            encoding="utf-8")
+        except Exception:
+            pass
+        return Reply(
+            "Animation on — breathing and blinking again."
+            if on else
+            "Animation off — still portrait from here.",
+            mood="happy" if on else "idle")
+
     def _proactive_route(self, raw: str, t: str) -> Reply | None:
         """check-ins off/on/status, check now, watch file."""
         m = re.match(r"(?:turn )?(?:check-?ins?|proactive"
@@ -1958,6 +1990,7 @@ class Brain:
                 "• “jobs”, “remind me daily at 9am to …”, “every 2 hours remind me to …”, “cancel job 1” — scheduled jobs, quiet hours 23:00–08:00\n"
                 "• “propose an upgrade” — I propose ONE upgrade from my shortlist; “approve upgrade” clones it (asks first, cloned code never runs), “run setup” / “run setup step N” runs allow-listed README steps after a config backup + test gate, “keep upgrade” / “rollback upgrade”, “upgrade status” / “upgrade journal”\n"
                 "• “check-in status”, “check-ins off/on”, “check now”, “watch file <path>” — I message first only on real changes (Primal Frontier plays, GalaxyWrites shelf, finished builds, long absence), max 2/day\n"
+                "• “animation off/on”, “animation status” — my breathing/blinking presence in the window (reduced motion)\n"
                 "• 👁 Look button: I describe your screen (local vision)\n"
                 "• “install desktop hands” — real clicks/typing in your apps (asks first, headless by default)\n"
                 "• “what's open”, “look at notepad”, “click Save in notepad”, “type hi into Search in chrome”\n"
@@ -1973,6 +2006,10 @@ class Brain:
         if t in ("hi", "hello", "hey", "yo", "hello ziggy", "hi ziggy",
                  "hi nova", "hello nova", "hey nova"):
             return Reply(self.greeting(), mood="happy")
+
+        if t in ("animation off", "animation on",
+                 "animation status", "reduced motion"):
+            return self._animation_route(t)
 
         personality_reply = self._personality_route(raw, t)
         if personality_reply is not None:
