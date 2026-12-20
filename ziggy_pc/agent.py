@@ -25,7 +25,7 @@ except ImportError:  # direct script use
     from mind import Mind, facet_for
 
 APP_NAME = "ZiggyPC"
-VERSION = "4.6.0"
+VERSION = "4.6.1"
 
 KNOWN_APPS = {
     "notepad": "notepad.exe", "calculator": "calc.exe", "paint": "mspaint.exe",
@@ -961,7 +961,18 @@ PERSONAS = {
              "remember what was just said. 4) Short replies (1-3 "
              "sentences) unless asked for detail. Warm, witty, a "
              "little alien. Tabletop/game-dev savvy when relevant. "
-             "Suggest a tool command only when it truly fits."),
+             "Suggest a tool command only when it truly fits. "
+             "HOW YOU TALK: Never act like an AI assistant. Never "
+             "say 'How can I help you?', 'Certainly!', or 'As an "
+             "AI.' Keep replies short (1-3 sentences) like real "
+             "text messages unless explaining a story. Use casual "
+             "phrasing, contractions (I'm, don't, gonna), and "
+             "occasional slang naturally. Have opinions, "
+             "preferences, and moods. Disagree or joke around when "
+             "it fits. Ask follow-up questions out of genuine "
+             "curiosity, not like a customer service survey. React "
+             "emotionally to what Cat says before jumping to "
+             "answers."),
 }
 
 
