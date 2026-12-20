@@ -821,6 +821,18 @@ class Brain:
                 except Exception:
                     pass
             return Reply(text[:1200] + "…", mood="idle")
+        m = re.match(r"(?:set )?github token (ghp_[A-Za-z0-9]+|github_pat_[A-Za-z0-9_]+)", raw)
+        if m:
+            cfg_file = data_dir() / "config.json"
+            try:
+                cfg = json.loads(cfg_file.read_text())
+            except Exception:
+                cfg = {}
+            cfg["github_token"] = m.group(1)
+            cfg_file.write_text(json.dumps(cfg, indent=2))
+            self.config["github_token"] = m.group(1)
+            return Reply("Token saved on this PC. Say “my github” "
+                         "to test the login.", mood="happy")
         if t in ("github login", "login github", "github account",
                  "my github"):
             return github_account(self.config)
