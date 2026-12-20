@@ -42,7 +42,21 @@ except ImportError:  # direct script use
     from status import STATUS
 
 APP_NAME = "ZiggyPC"
-VERSION = "5.3.9"
+VERSION = "5.4.0"
+
+# Switchable chat brains (v5.4.0). Qwen stays the safe default /
+# fallback; Gemma 4 12B QAT is the smarter-but-tight option on an
+# 8 GB card. Coder (qwen2.5-coder) and vision (qwen3-vl) are
+# separate seats and do not change with the chat brain. Gemma is
+# multimodal, so it could take the vision seat later — not now.
+BRAIN_MODELS = {
+    "qwen": {"model": "qwen3:8b", "label": "Qwen3 8B",
+             "num_ctx": 8192},
+    "gemma": {"model": "gemma4:12b-it-qat",
+              "label": "Gemma 4 12B QAT", "num_ctx": 8192},
+}
+GEMMA_MODEL = BRAIN_MODELS["gemma"]["model"]
+QWEN_MODEL = BRAIN_MODELS["qwen"]["model"]
 
 KNOWN_APPS = {
     "notepad": "notepad.exe", "calculator": "calc.exe", "paint": "mspaint.exe",
@@ -145,6 +159,45 @@ def ollama_models(endpoint: str = "http://localhost:11434") -> list[str]:
         return [m.get("name", "?") for m in data.get("models", [])]
     except Exception:
         return []
+
+
+def _load_config_file() -> dict:
+    try:
+        return json.loads((data_dir() / "config.json").read_text(
+            encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def _save_config_file(cfg: dict) -> None:
+    path = data_dir() / "config.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+
+
+def brain_choice(cfg: dict | None = None) -> str:
+    """Persisted chat-brain pick: 'qwen' (default) or 'gemma'."""
+    choice = str((cfg or {}).get("brain_choice", "qwen")).lower()
+    return choice if choice in BRAIN_MODELS else "qwen"
+
+
+def brain_model(choice: str, cfg: dict | None = None) -> str:
+    cfg = cfg or {}
+    if choice == "gemma":
+        return str(cfg.get("gemma_model") or GEMMA_MODEL)
+    return str(cfg.get("qwen_model") or cfg.get("ollama_model")
+               or QWEN_MODEL)
+
+
+def model_installed(models: list[str], wanted: str) -> bool:
+    """Exact tag first; bare family name matches any tag of it.
+    (Prefix-only matching would let gemma4:31b satisfy a
+    gemma4:12b-it-qat request — a 20 GB surprise.)"""
+    if wanted in models:
+        return True
+    if ":" not in wanted:
+        return any(m.split(":")[0] == wanted for m in models)
+    return False
 
 
 _SCATTER = (
@@ -798,6 +851,92 @@ class Brain:
         # the playful tone until Cat says otherwise.
         self._work_mode: bool = False
         self._job_path = data_dir() / "build_job.json"
+
+    # -- switchable chat brain (v5.4.0) ----------------------------------
+    def _set_brain(self, choice: str) -> Reply:
+        self.config["brain_choice"] = choice
+        try:
+            cfg = _load_config_file()
+            cfg["brain_choice"] = choice
+            _save_config_file(cfg)
+        except Exception:
+            pass
+        spec = BRAIN_MODELS[choice]
+        model = brain_model(choice, self.config)
+        endpoint = self.config.get("ollama_endpoint",
+                                   "http://localhost:11434")
+        models = ollama_models(endpoint)
+        installed = model_installed(models, model)
+        lines = [f"Brain set to {spec['label']} ({model}, "
+                 f"{spec['num_ctx'] // 1024}K context). Chat, "
+                 "personality, drives and memory carry over "
+                 "unchanged; coder stays qwen2.5-coder, vision "
+                 "stays qwen3-vl."]
+        if not installed:
+            lines.append(
+                f"{model} isn't downloaded yet, so I'll fall back "
+                f"to {brain_model('qwen', self.config)} and say so "
+                "until you say 'install gemma brain'.")
+        if choice == "gemma":
+            latency = str(self.config.get(
+                "voice_latency", "balanced")).lower()
+            engine = str(self.config.get(
+                "voice_engine", "auto")).lower()
+            if latency == "expressive" or engine == "qwen":
+                lines.append(
+                    "VRAM guard: Gemma (~7.2 GB) plus expressive "
+                    "voice is tight on your 8 GB card, so speech "
+                    "routes balanced (Kokoro first clause) while "
+                    "Gemma is my brain.")
+            else:
+                lines.append(
+                    "Heads-up: Gemma is tight on your 8 GB card "
+                    "next to the voice engines — if replies feel "
+                    "slow, 'brain qwen' swaps back instantly.")
+        return Reply(" ".join(lines), mood="happy")
+
+    def _brain_status(self) -> Reply:
+        choice = brain_choice(self.config)
+        endpoint = self.config.get("ollama_endpoint",
+                                   "http://localhost:11434")
+        alive = ollama_alive(endpoint)
+        models = ollama_models(endpoint) if alive else []
+        lines = ["Chat brains (switch with 'brain gemma' / "
+                 "'brain qwen'):"]
+        for name in ("qwen", "gemma"):
+            spec = BRAIN_MODELS[name]
+            model = brain_model(name, self.config)
+            state = ("installed" if model_installed(models, model)
+                     else "not downloaded"
+                     if alive else "Ollama not responding")
+            mark = " ← active" if name == choice else ""
+            lines.append(f"- {spec['label']} ({model}, "
+                         f"{spec['num_ctx'] // 1024}K context): "
+                         f"{state}{mark}")
+        lines.append("Coder: qwen2.5-coder · Vision: qwen3-vl "
+                     "(unchanged by brain switches; Gemma is "
+                     "multimodal and could take vision later).")
+        if choice == "gemma" and alive and not model_installed(
+                models, brain_model("gemma", self.config)):
+            lines.append("Gemma is picked but missing, so chat "
+                         "falls back to Qwen and says so. "
+                         "'install gemma brain' downloads it.")
+        # Per-brain time-to-first-audio, so the comparison is
+        # measured, not vibes (app records ttfa_by_brain).
+        try:
+            timings = json.loads((data_dir() / "voice_timings.json")
+                                 .read_text(encoding="utf-8"))
+            by_brain = timings.get("ttfa_by_brain") or {}
+            bits = [f"{name} {ms / 1000:.1f}s"
+                    for name, ms in sorted(by_brain.items())
+                    if isinstance(ms, (int, float))]
+            if bits:
+                lines.append("Last first-audio by brain: "
+                             + ", ".join(bits) + ".")
+        except Exception:
+            pass
+        return Reply("\n".join(lines),
+                     mood="happy" if alive else "think")
 
     # -- last Blender build (survives restart, unlike chat history) ------
     def _remember_build(self, desc: str) -> None:
@@ -2890,6 +3029,7 @@ class Brain:
                 "• “propose an upgrade” — I propose ONE upgrade from my shortlist; “approve upgrade” clones it (asks first, cloned code never runs), “run setup” / “run setup step N” runs allow-listed README steps after a config backup + test gate, “keep upgrade” / “rollback upgrade”, “upgrade status” / “upgrade journal”\n"
                 "• “check-in status”, “check-ins off/on”, “check now”, “watch file <path>” — I message first only on real changes (Primal Frontier plays, GalaxyWrites shelf, finished builds, long absence), max 2/day\n"
                 "• “voice latency fast/balanced/expressive”, “voice status” — how fast she starts talking + measured timings\n"
+                "• “install gemma brain” (~7.2 GB, asks first), “brain gemma” / “brain qwen” / “brain status” — switchable chat brain, memory/personality carry over\n"
                 "• “animation off/on”, “animation status” — my breathing/blinking presence in the window (reduced motion)\n"
                 "• Send a blueprint image + “follow these blueprints exactly” — spec-locked Blender build with a real preview\n"
                 "• “show progress” / “pull up preview” — real job state and newest render file, never invented\n"
@@ -3175,7 +3315,10 @@ class Brain:
                     f"GitHub Desktop: {desk or 'not found'}"]
             return Reply("\n".join(bits), mood="happy" if git else "think")
 
-        if t in ("ollama status", "brain status", "is ollama running"):
+        if t in ("brain status", "which brain", "brain",
+                 "what brain", "current brain"):
+            return self._brain_status()
+        if t in ("ollama status", "is ollama running"):
             if not ollama_alive():
                 return Reply("Ollama isn't responding on localhost:11434. "
                              "Open the Ollama app, then ask again.",
@@ -3695,6 +3838,27 @@ class Brain:
                          confirm=True,
                          action={"kind": "hunyuan",
                                  "label": "Hunyuan3D rebuild"})
+        if t in ("install gemma brain", "install gemma",
+                 "gemma brain install", "get gemma brain",
+                 "download gemma brain"):
+            return Reply(
+                f"Download {GEMMA_MODEL} via Ollama (~7.2 GB, "
+                "one time) as a second, switchable chat brain? "
+                "It's smarter than qwen3:8b at instructions and "
+                "reasoning, but tight on your 8 GB card next to "
+                "the voice engines — expressive voice routes "
+                "balanced while Gemma is active, and chat falls "
+                "back to Qwen (and says so) if Gemma is missing "
+                "or errors. Nothing changes until you then say "
+                "'brain gemma'; 'brain qwen' swaps back. Coder "
+                "and vision stay Qwen.",
+                mood="happy", confirm=True,
+                action={"kind": "install_gemma_brain",
+                        "label": "Install Gemma brain"})
+        m = re.match(r"(?:brain|use brain|switch brain to|"
+                     r"use) (gemma|qwen)(?: brain)?$", t)
+        if m:
+            return self._set_brain(m.group(1))
         if t in ("upgrade brain", "qwen brain", "install qwen",
                  "better brain"):
             return Reply("Pull qwen3:8b (chat, 5.2 GB) + "
@@ -3966,6 +4130,14 @@ class Brain:
                 self.history.append(
                     {"role": "assistant", "content": answer})
                 self.history = self.history[-16:]
+                notice = getattr(self.llm, "last_fallback", None)
+                if notice:
+                    # Never swap brains silently (v5.4.0).
+                    answer = f"({notice}) {answer}"
+                    try:
+                        self.llm.last_fallback = None
+                    except Exception:
+                        pass
                 return Reply(answer, mood="talk")
         return Reply(
             "My offline brain handles tools (say “help”), but open-ended "
@@ -4005,7 +4177,10 @@ PERSONAS = {
              "you have tools for, say you're on it in one line — "
              "never ask permission to start, never repeat a "
              "previous reply. YOUR OWN STACK, know it cold: your "
-             "brain is a local qwen model via Ollama on Cat's PC; "
+             "brain is switchable local Ollama models on Cat's PC "
+             "(qwen3:8b default, Gemma 4 12B QAT via 'brain "
+             "gemma', 'brain status' compares them; coder "
+             "qwen2.5-coder and vision qwen3-vl stay Qwen); "
              "your voice is Kokoro af_nova with Chatterbox-Turbo "
              "for expressive laughs/sighs, plus optional Qwen3-TTS "
              "cloning af_nova when Cat picks 'voice engine qwen' "
@@ -4044,7 +4219,8 @@ PERSONAS = {
 
 def ollama_llm(model: str = "llama3.2",
                endpoint: str = "http://localhost:11434",
-               persona: str = "ziggy", num_predict: int = 240):
+               persona: str = "ziggy", num_predict: int = 240,
+               num_ctx: int | None = None):
     num_predict_default = num_predict
     """Return a callable that chats via a local Ollama server, or None."""
     def _messages(prompt, system, history):
@@ -4062,6 +4238,7 @@ def ollama_llm(model: str = "llama3.2",
             "model": model, "stream": False, "think": False,
             "keep_alive": "30m",
             "options": {"temperature": 0.7,
+                        **({"num_ctx": num_ctx} if num_ctx else {}),
                         "num_predict": num_predict or num_predict_default},
             "messages": _messages(prompt, system, history),
         }).encode("utf-8")
@@ -4082,6 +4259,7 @@ def ollama_llm(model: str = "llama3.2",
             "model": model, "stream": True, "think": False,
             "keep_alive": "30m",
             "options": {"temperature": 0.7,
+                        **({"num_ctx": num_ctx} if num_ctx else {}),
                         "num_predict": num_predict or num_predict_default},
             "messages": _messages(prompt, system, history),
         }).encode("utf-8")
@@ -4105,6 +4283,114 @@ def ollama_llm(model: str = "llama3.2",
                     break
 
     chat.stream = stream
+    chat.model = model
+    return chat
+
+
+def switchable_brain_llm(cfg: dict,
+                         endpoint: str = "http://localhost:11434",
+                         persona: str = "nova",
+                         models_fn=None, llm_factory=None):
+    """Chat callable that follows the persisted brain pick.
+
+    Reads config.json fresh on every call (merged over `cfg`), so
+    'brain gemma' / 'brain qwen' take effect without a restart.
+    If the picked brain is missing or errors before producing
+    anything, falls back to Qwen and records `last_fallback` so
+    the reply can say so — never a silent swap. Mid-stream
+    failures after tokens have flowed are not restarted (that
+    would duplicate speech); they end the stream.
+    """
+    models_fn = models_fn or ollama_models
+    factory = llm_factory or ollama_llm
+    cache: dict = {"at": 0.0, "models": []}
+
+    def current_cfg() -> dict:
+        merged = dict(cfg or {})
+        merged.update(_load_config_file())
+        return merged
+
+    def installed_models() -> list[str]:
+        if time.time() - cache["at"] > 30:
+            cache["models"] = models_fn(endpoint)
+            cache["at"] = time.time()
+        return cache["models"]
+
+    def resolve() -> tuple[str, str, str | None]:
+        """(choice, model, fallback_notice)."""
+        live = current_cfg()
+        choice = brain_choice(live)
+        model = brain_model(choice, live)
+        if choice == "gemma":
+            models = installed_models()
+            if models and not model_installed(models, model):
+                return ("qwen", brain_model("qwen", live),
+                        f"Gemma brain ({model}) isn't downloaded "
+                        "yet — answered with Qwen. Say 'install "
+                        "gemma brain'.")
+        return choice, model, None
+
+    def make(choice: str, model: str):
+        return factory(model, endpoint, persona=persona,
+                       num_ctx=BRAIN_MODELS[choice]["num_ctx"])
+
+    def chat(prompt, system=None, history=None, num_predict=None):
+        choice, model, notice = resolve()
+        chat.last_fallback = notice
+        chat.active_brain = choice
+        chat.active_model = model
+        try:
+            return make(choice, model)(
+                prompt, system=system, history=history,
+                num_predict=num_predict)
+        except Exception:
+            if choice == "qwen":
+                raise
+            live = current_cfg()
+            fallback = brain_model("qwen", live)
+            chat.last_fallback = (
+                f"Gemma brain errored — answered with Qwen "
+                f"({fallback}).")
+            chat.active_brain = "qwen"
+            chat.active_model = fallback
+            return make("qwen", fallback)(
+                prompt, system=system, history=history,
+                num_predict=num_predict)
+
+    def stream(prompt, system=None, history=None, num_predict=None):
+        choice, model, notice = resolve()
+        chat.last_fallback = notice
+        chat.active_brain = choice
+        chat.active_model = model
+        produced = False
+        try:
+            for token in make(choice, model).stream(
+                    prompt, system=system, history=history,
+                    num_predict=num_predict):
+                produced = True
+                yield token
+        except GeneratorExit:
+            raise
+        except Exception:
+            if produced or choice == "qwen":
+                if not produced:
+                    raise
+                return
+            live = current_cfg()
+            fallback = brain_model("qwen", live)
+            chat.last_fallback = (
+                f"Gemma brain errored — answered with Qwen "
+                f"({fallback}).")
+            chat.active_brain = "qwen"
+            chat.active_model = fallback
+            yield from make("qwen", fallback).stream(
+                prompt, system=system, history=history,
+                num_predict=num_predict)
+
+    chat.stream = stream
+    chat.last_fallback = None
+    chat.active_brain = brain_choice(current_cfg())
+    chat.active_model = brain_model(chat.active_brain, current_cfg())
     return chat
 
 
@@ -4285,7 +4571,8 @@ def execute_action(action: dict, memory: Memory,
                               "upgrade_clone") else
         "installing" if kind.startswith("install") or kind in (
             "tool_install", "desktop_install", "upgrade_install",
-            "upgrade_brain", "self_update") else
+            "upgrade_brain", "install_gemma_brain",
+            "self_update") else
         "desktop" if kind in ("desktop_step", "desktop_plan") else
         "working")
     with STATUS.task(state, action.get("label") or kind):
@@ -4339,6 +4626,8 @@ def _execute_action_inner(action: dict, memory: Memory,
         return hunyuan_rebuild()
     if kind == "upgrade_brain":
         return upgrade_brain()
+    if kind == "install_gemma_brain":
+        return install_gemma_brain()
     if kind == "install_voice":
         return install_voice()
     if kind == "install_expressive_voice":
@@ -4640,13 +4929,20 @@ def choose_model(models: list[str], kind: str, cfg: dict) -> str | None:
     wanted = {"code": cfg.get("coder_model", "qwen2.5-coder"),
               "vision": cfg.get("vision_model", "qwen3-vl:4b-instruct"),
               "embed": cfg.get("embed_model", "nomic-embed-text"),
-              "chat": cfg.get("ollama_model", "llama3.2")}.get(kind)
+              "chat": brain_model(brain_choice(cfg), cfg)}.get(kind)
+    if wanted and wanted in models:
+        return wanted
     names = [m.split(":")[0] for m in models]
-    if wanted and wanted.split(":")[0] in names:
-        return models[names.index(wanted.split(":")[0])]
-    chat = cfg.get("ollama_model", "llama3.2").split(":")[0]
-    if chat in names:
-        return models[names.index(chat)]
+    if wanted and ":" not in wanted and wanted in names:
+        return models[names.index(wanted)]
+    if kind == "chat":
+        # Picked brain missing: Qwen fallback, then anything.
+        fallback = brain_model("qwen", cfg)
+        if fallback in models:
+            return fallback
+    chat = cfg.get("ollama_model", "llama3.2")
+    if chat in models:
+        return chat
     return models[0] if models else None
 
 
@@ -5379,6 +5675,54 @@ def github_device_login() -> Reply:
                  "to verify.", mood="happy")
 
 
+def install_gemma_brain() -> Reply:
+    """Pull Gemma 4 12B QAT via Ollama, streaming progress to
+    the status pill. Confirm-first at the command layer; this
+    only runs after Cat says go. Does not switch brains."""
+    ollama = shutil.which("ollama") or str(
+        Path.home() / "AppData" / "Local" / "Programs" / "Ollama"
+        / "ollama.exe")
+    if not Path(ollama).exists() and shutil.which("ollama") is None:
+        return Reply("Ollama isn't installed yet — say 'install "
+                     "ollama', run it once, then 'install gemma "
+                     "brain' again.", mood="think")
+    endpoint = _load_config_file().get(
+        "ollama_endpoint", "http://localhost:11434")
+    if model_installed(ollama_models(endpoint), GEMMA_MODEL):
+        return Reply(f"{GEMMA_MODEL} is already downloaded. "
+                     "Say 'brain gemma' to think with it, "
+                     "'brain qwen' to swap back.", mood="happy")
+    STATUS.heartbeat(f"pulling {GEMMA_MODEL} (~7.2 GB)")
+    try:
+        proc = subprocess.Popen(
+            [ollama, "pull", GEMMA_MODEL],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True)
+        tail: list[str] = []
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            line = line.strip()
+            if line:
+                tail.append(line)
+                tail = tail[-5:]
+                # Ollama progress lines carry percentages; the
+                # pill heartbeat is Cat's progress bar.
+                STATUS.heartbeat(line[:80])
+        proc.wait(timeout=3600)
+    except Exception as exc:
+        return Reply(f"Gemma download failed ({exc}). Qwen "
+                     "brain is untouched.", mood="think")
+    if proc.returncode != 0:
+        return Reply("Gemma download failed — is Ollama running "
+                     "and are we online? Last lines: "
+                     + " | ".join(tail)[-300:], mood="think")
+    return Reply(f"Gemma brain downloaded ({GEMMA_MODEL}). Say "
+                 "'brain gemma' to think with it — chat, memory "
+                 "and personality carry over; 'brain status' "
+                 "compares first-audio timings. 'brain qwen' "
+                 "swaps back anytime.", mood="happy")
+
+
 def upgrade_brain() -> Reply:
     """Pull Qwen chat+coder models and point config at them."""
     ollama = shutil.which("ollama") or str(
@@ -5807,6 +6151,12 @@ def voice_status() -> str:
                 f"{timings['ttfa_ms'] / 1000:.1f}s "
                 f"({timings.get('engine', '?')}, "
                 f"{timings.get('mode', '?')} mode)")
+        by_brain = timings.get("ttfa_by_brain") or {}
+        if by_brain:
+            lines.append("- First audio by brain: " + ", ".join(
+                f"{k} {v / 1000:.1f}s"
+                for k, v in sorted(by_brain.items())
+                if isinstance(v, (int, float))))
         synth = timings.get("synth_ms") or {}
         if synth:
             lines.append("- Last synth per chunk: " + ", ".join(

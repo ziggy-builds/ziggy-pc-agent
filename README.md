@@ -502,3 +502,22 @@ Self-heal always uses both attempts: a coder failure
 accumulates banned symbols from each traceback ("operator X
 does not exist, do not use it") into the next prompt, and
 every attempt's reason lands in the final reply.
+
+### v5.4.0: switchable Gemma brain
+
+Cat approved Gemma 4 12B as a second chat brain beside
+qwen3:8b (the 31B needs ~21 GB VRAM — no fit for the 8 GB
+2080 SUPER). `install gemma brain` confirms first, then pulls
+`gemma4:12b-it-qat` (~7.2 GB) via Ollama with progress on the
+status pill. `brain gemma` / `brain qwen` switch live (persisted
+in config.json, no restart), `brain status` lists both brains,
+install state and last first-audio timing per brain so the
+comparison is measured. Chat, personality, drives and memory
+carry over unchanged; coder stays qwen2.5-coder and vision
+stays qwen3-vl (Gemma is multimodal and could take the vision
+seat later). Both brains run an 8K context cap with keep_alive
+residency and clause streaming. If Gemma is missing or errors
+before producing anything, chat auto-falls-back to Qwen and
+says so in the reply — never a silent swap. VRAM guard: while
+Gemma is active, expressive voice latency routes balanced
+(Kokoro first clause) so brain + voice fit the card.

@@ -19,7 +19,8 @@ from tkinter import messagebox
 
 from .agent import (Brain, Memory, Reply, choose_model, data_dir,
                     execute_action, find_blender, find_git, ollama_alive,
-                    ollama_embed, ollama_llm, ollama_models, vision_ask)
+                    ollama_embed, ollama_llm, ollama_models,
+                    switchable_brain_llm, vision_ask)
 from .presence import (BlinkScheduler, animation_enabled,
                        breathing_offset, face_for, frame_index)
 from .status import STATUS
@@ -30,7 +31,10 @@ NAVY, TEAL, GOLD, CREAM = "#0a1830", "#14b8a6", "#d99a2b", "#f3ead8"
 
 
 def load_config() -> dict:
-    cfg = {"ollama_model": "llama3.2", "coder_model": "qwen2.5-coder",
+    cfg = {"ollama_model": "qwen3:8b", "brain_choice": "qwen",
+           "qwen_model": "qwen3:8b",
+           "gemma_model": "gemma4:12b-it-qat",
+           "coder_model": "qwen2.5-coder",
            "vision_model": "qwen3-vl:4b-instruct", "embed_model": "nomic-embed-text",
            "update_repo": "ziggy-builds/ziggy-pc-agent",
            "ollama_endpoint": "http://localhost:11434",
@@ -725,6 +729,11 @@ def _speech_worker() -> None:
         cfg = load_config()
         engine = str(cfg.get("voice_engine", "auto")).lower()
         mode = str(cfg.get("voice_latency", "balanced")).lower()
+        brain = str(cfg.get("brain_choice", "qwen")).lower()
+        if brain == "gemma" and mode == "expressive":
+            # VRAM guard (v5.4.0): Gemma ~7.2 GB + expressive
+            # voice does not fit an 8 GB card comfortably.
+            mode = "balanced"
 
         heard = {"done": False}
 
@@ -736,9 +745,14 @@ def _speech_worker() -> None:
                     and _TTFA_RECORDED["gen"] != _gen):
                 heard["done"] = True
                 _TTFA_RECORDED["gen"] = _gen
-                _record_timing(
-                    ttfa_ms=int((time.time() - _at) * 1000),
-                    engine=eng, mode=_mode)
+                ms = int((time.time() - _at) * 1000)
+                with _TIMINGS_LOCK:
+                    by_brain = dict(
+                        _TIMINGS.get("ttfa_by_brain") or {})
+                    by_brain[brain] = ms
+                _record_timing(ttfa_ms=ms, engine=eng,
+                               mode=_mode, brain=brain,
+                               ttfa_by_brain=by_brain)
 
         try:
             with STATUS.task("speaking", text.strip()[:60]):
@@ -1049,8 +1063,8 @@ class ZiggyWindow:
         self._load_anim()
         self.root.title(f"{self.name} PC")
         if getattr(self, "_chat_model", None):
-            self.brain.llm = ollama_llm(
-                self._chat_model, self.cfg["ollama_endpoint"],
+            self.brain.llm = switchable_brain_llm(
+                self.cfg, self.cfg["ollama_endpoint"],
                 persona="ziggy" if self.cfg["skin"] == "ziggy" else "nova")
         self._say(self.name,
                   "Hey Cat — Nova here, GalaxyWrites' AI-generated host, "
@@ -1075,9 +1089,12 @@ class ZiggyWindow:
         embed_model = choose_model(models, "embed", self.cfg)
         self._chat_model, self._code_model = chat_model, code_model
         if chat_model:
-            self.brain.llm = ollama_llm(chat_model, endpoint,
-                                        persona="ziggy" if self.cfg.get("skin") == "ziggy"
-                                        else "nova")
+            # Switchable: follows 'brain gemma/qwen' live, falls
+            # back to Qwen with a spoken notice (v5.4.0).
+            self.brain.llm = switchable_brain_llm(
+                self.cfg, endpoint,
+                persona="ziggy" if self.cfg.get("skin") == "ziggy"
+                else "nova")
         if code_model:
             self.brain.llm_code = ollama_llm(code_model, endpoint,
                                              num_predict=1500)
@@ -1454,6 +1471,7 @@ class ZiggyWindow:
                     "blender_freeform", "self_update", "tool_install",
                     "render_anim", "create_repo", "github_login", "upgrade_brain", "hunyuan", "install_voice",
                     "install_expressive_voice", "install_qwen_voice",
+                    "install_gemma_brain",
                     "install_memvid", "desktop_install",
                     "upgrade_clone", "upgrade_install",
                     "upgrade_skip_setup", "upgrade_keep",
