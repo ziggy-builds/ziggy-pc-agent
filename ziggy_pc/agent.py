@@ -850,6 +850,14 @@ class Brain:
                          action={"kind": "create_repo",
                                  "target": m.group(1),
                                  "label": f"Create repo {m.group(1)}"})
+        if t in ("upgrade brain", "qwen brain", "install qwen",
+                 "better brain"):
+            return Reply("Pull qwen3:8b (chat, 5.2 GB) + "
+                         "qwen2.5-coder:7b (code, 4.7 GB) via Ollama "
+                         "and make them my brain? llama3.2 stays as "
+                         "backup.", mood="think", confirm=True,
+                         action={"kind": "upgrade_brain",
+                                 "label": "Qwen brain upgrade"})
         if t in ("gpu info", "my gpu", "gpu status"):
             return Reply(gpu_info(), mood="idle")
         if t in ("disk space", "storage"):
@@ -1016,6 +1024,8 @@ def execute_action(action: dict, memory: Memory) -> Reply | None:
         return blender_build_script(Path(action["target"]), action["label"])
     if kind == "tool_install":
         return tool_install(action["target"])
+    if kind == "upgrade_brain":
+        return upgrade_brain()
     if kind == "github_login":
         return github_device_login()
     if kind == "create_repo":
@@ -1526,3 +1536,36 @@ def github_device_login() -> Reply:
     cfg_file.write_text(json.dumps(cfg, indent=2))
     return Reply("GitHub login saved on this PC. Say “my github” "
                  "to verify.", mood="happy")
+
+
+def upgrade_brain() -> Reply:
+    """Pull Qwen chat+coder models and point config at them."""
+    ollama = shutil.which("ollama") or str(
+        Path.home() / "AppData" / "Local" / "Programs" / "Ollama"
+        / "ollama.exe")
+    pulled = []
+    for model in ("qwen3:8b", "qwen2.5-coder:7b", "nomic-embed-text",
+                  "moondream"):
+        try:
+            run = subprocess.run([ollama, "pull", model],
+                                 capture_output=True, text=True,
+                                 timeout=3600)
+            if run.returncode == 0:
+                pulled.append(model)
+        except Exception:
+            pass
+    if "qwen3:8b" not in pulled:
+        return Reply("Couldn't pull qwen3:8b — is Ollama running "
+                     "and are we online?", mood="think")
+    cfg_file = data_dir() / "config.json"
+    try:
+        cfg = json.loads(cfg_file.read_text())
+    except Exception:
+        cfg = {}
+    cfg["ollama_model"] = "qwen3:8b"
+    if "qwen2.5-coder:7b" in pulled:
+        cfg["coder_model"] = "qwen2.5-coder:7b"
+    cfg_file.write_text(json.dumps(cfg, indent=2))
+    return Reply("Qwen brain installed: " + ", ".join(pulled) +
+                 ". Restart me and I think with qwen3:8b, code "
+                 "with qwen2.5-coder.", mood="happy")
