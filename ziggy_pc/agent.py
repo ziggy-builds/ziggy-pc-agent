@@ -40,7 +40,7 @@ except ImportError:  # direct script use
     import proof as _proof
 
 APP_NAME = "ZiggyPC"
-VERSION = "5.3.3"
+VERSION = "5.3.4"
 
 KNOWN_APPS = {
     "notepad": "notepad.exe", "calculator": "calc.exe", "paint": "mspaint.exe",
@@ -361,6 +361,23 @@ SELF_UPGRADE_AREAS = [
               "conversations"},
 ]
 
+# Already integrated into Nova (v4.10-v5.0) or already her voice:
+# the self-enhancement search must never re-propose these as new.
+# Cat picked agent-desktop/Qwen3-TTS/memvid/hermes, they were
+# cloned and integrated, then Nova offered the same list again.
+INTEGRATED_UPGRADES = {
+    "vercel-labs/agent-desktop":
+        "agent-desktop (desktop hands, integrated v4.10)",
+    "qwenlm/qwen3-tts": "Qwen3-TTS (voice engine, integrated v4.11)",
+    "memvid/memvid": "memvid (long-term memory, integrated v4.12)",
+    "fathah/hermes-desktop":
+        "hermes-desktop patterns (personality, native in v5.0)",
+    "resemble-ai/chatterbox":
+        "Chatterbox (expressive voice, already my engine)",
+    "hexgrad/kokoro": "Kokoro (af_nova voice, already my engine)",
+}
+
+
 _PERMISSIVE_LICENSES = {"MIT", "Apache-2.0", "BSD-2-Clause",
                         "BSD-3-Clause", "ISC", "Unlicense", "CC0-1.0"}
 
@@ -490,6 +507,75 @@ def _is_self_upgrade_intent(t: str) -> bool:
                  "self-improve", "level yourself up")
 
 
+def _is_new_options_intent(t: str) -> bool:
+    """'we already did these give new options' / 'different ones'.
+
+    A follow-up to an upgrade shortlist: rerun excluding the
+    previous picks and everything already installed/cloned, and
+    present NEW options only. Without this it fell to free chat,
+    which answered with generic spaceship/cityscape ideas.
+    """
+    if re.search(r"\balready\b[^.]*\b(did|done|have|got|installed|"
+                 r"cloned|tried|picked)\b", t):
+        return True
+    if re.search(r"\b(new|different|other|fresh|more)\s+"
+                 r"(options|ones|picks|repos|upgrades|candidates|"
+                 r"suggestions)\b", t):
+        return True
+    return t in ("what else", "anything else", "give me new ones",
+                 "new options", "different options",
+                 "other options", "show new options",
+                 "give new options")
+
+
+def _is_work_mode_intent(t: str) -> bool:
+    """'stop the game. time to work' — drop the playful tone.
+
+    The old time route matched the word "time" anywhere, so this
+    got a date/time reply. Work mode is a mode switch, never a
+    clock question.
+    """
+    return bool(re.search(
+        r"\b(stop|quit|enough of|no more)\b[^.]*\b(game|playing|"
+        r"joking|messing around|fooling around)\b", t)
+        or re.search(r"\b(time to work|get to work|back to work|"
+                     r"work mode|get serious|be serious|"
+                     r"serious mode|focus mode|let'?s work|"
+                     r"enough playing|stop playing)\b", t))
+
+
+def _is_time_intent(t: str) -> bool:
+    """Only an actual clock/calendar question. 'time to work' and
+    'remind me in 20 minutes' are not."""
+    return bool(re.match(
+        r"(what('s| is)?\s+(the\s+)?(time|date|day)|"
+        r"what day is it|what time is it|tell me the time|"
+        r"current (time|date))\b", t)
+        or t in ("time", "date", "day", "what time", "the time"))
+
+
+def _picture_query(t: str):
+    """'find a picture of a car' -> ("image", "car").
+
+    Returns (kind, query) or None. Without this route the request
+    fell to free chat, which invented a bracket-narrated Blender
+    search bar and a fake image. Real route: Chrome image search
+    (the existing show-me action)."""
+    m = re.match(
+        r"(?:find|show|get|search for|look up|pull up|fetch)"
+        r"(?: me)?\s+(?:a |an |some )?"
+        r"(pictures?|images?|photos?|pics?|videos?)\s+(?:of|for)\s+"
+        r"(.+)$", t)
+    if not m:
+        m = re.match(r"(pictures?|images?|photos?|pics?)\s+"
+                     r"(?:of|for)\s+(.+)$", t)
+        if not m:
+            return None
+    kind = "video" if m.group(1).startswith("video") else "image"
+    query = re.sub(r"^(a|an|the)\s+", "", m.group(2).strip())
+    return (kind, query) if query else None
+
+
 class Brain:
     """Offline command brain. `llm` is an optional callable(str)->str|None."""
 
@@ -553,6 +639,9 @@ class Brain:
         self.activity = _proof.ActivityLog(
             data_dir() / "activity.jsonl")
         self._attached_image: dict | None = None
+        # Work mode (v5.3.4): "stop the game. time to work" drops
+        # the playful tone until Cat says otherwise.
+        self._work_mode: bool = False
         self._job_path = data_dir() / "build_job.json"
 
     # -- last Blender build (survives restart, unlike chat history) ------
@@ -671,33 +760,90 @@ class Brain:
         return Reply(text, mood="happy")
 
     # -- self-enhancement GitHub search ----------------------------------
-    def _self_upgrade_search(self) -> Reply:
+    def _known_upgrades(self):
+        """(excluded full names, cloned basenames, installed labels).
+
+        Excluded = integrated into Nova already + kept/rejected/
+        rolled-back in the upgrade journal. Cloned basenames come
+        from scanning the repos/ and tools/ folders, so anything
+        already on disk is never re-proposed as new.
+        """
+        excluded = set(INTEGRATED_UPGRADES)
+        try:
+            excluded |= self.upgrade_loop().tried_repos()
+        except Exception:
+            pass
+        cloned = set()
+        for folder_name in ("repos", "tools"):
+            try:
+                folder = data_dir() / folder_name
+                if folder.is_dir():
+                    cloned |= {child.name.lower()
+                               for child in folder.iterdir()
+                               if child.is_dir()}
+            except Exception:
+                pass
+        labels = list(INTEGRATED_UPGRADES.values())
+        extra = sorted(name for name in cloned
+                       if name not in {n.split("/")[-1]
+                                       for n in excluded})
+        if extra:
+            labels.append("already cloned here: "
+                          + ", ".join(extra[:8]))
+        return excluded, cloned, labels
+
+    def _self_upgrade_search(self, exclude_extra=None,
+                             new_only: bool = False) -> Reply:
+        excluded, cloned, installed = self._known_upgrades()
+        excluded |= {str(n).lower() for n in (exclude_extra or [])}
         candidates: list[dict] = []
         failures = 0
         for spec in SELF_UPGRADE_AREAS:
             try:
-                results = github_search(spec["query"], limit=4)
+                # Deeper pool than the old 4/area: after excluding
+                # integrated/cloned/previous picks, runners-up
+                # must still exist or "new options" finds nothing.
+                results = github_search(spec["query"], limit=10)
             except Exception:
                 failures += 1
                 continue
             for repo in results:
+                name = str(repo.get("name") or "").lower()
+                if name in excluded \
+                        or name.split("/")[-1] in cloned:
+                    continue
                 candidates.append({**repo, "area": spec["area"],
                                    "gives": spec["gives"]})
         picks = rank_upgrade_picks(candidates)
+        already = ("Already in me or on disk, so excluded: "
+                   + "; ".join(installed) + ".")
         if not picks:
+            if failures == len(SELF_UPGRADE_AREAS):
+                return Reply(
+                    "I actually tried to search GitHub for upgrades "
+                    "to me — memory, voice, vision, Blender, desktop "
+                    "hands, personality — but GitHub didn't answer "
+                    f"({failures} of {len(SELF_UPGRADE_AREAS)} "
+                    "searches failed). Are we online, or "
+                    "rate-limited? Ask me again in a minute and "
+                    "I'll rerun it for real.", mood="think")
             return Reply(
-                "I actually tried to search GitHub for upgrades to "
-                "me — memory, voice, vision, Blender, desktop hands, "
-                "personality — but GitHub didn't answer"
-                + (f" ({failures} of {len(SELF_UPGRADE_AREAS)} "
-                   "searches failed)" if failures else "")
-                + ". Are we online, or rate-limited? Ask me again "
-                "in a minute and I'll rerun it for real.",
-                mood="think")
+                "I searched GitHub across my stack and excluded "
+                "everything already integrated, cloned, kept or "
+                "rejected"
+                + (" and the previous shortlist" if new_only else "")
+                + " — and nothing new came back that clears the "
+                "bar. " + already + " I won't re-offer the same "
+                "list dressed up as new; ask again later and "
+                "fresh repos may have landed.", mood="think")
         self._upgrade_picks = picks
         self._save_upgrade_picks()
         self.journal("Searched GitHub for self-upgrades: "
                      + ", ".join(p["name"] for p in picks))
+        self.activity.append(
+            "github_search", "self-upgrades"
+            + (" (new options only)" if new_only else ""),
+            ", ".join(p["name"] for p in picks))
         lines = []
         for i, p in enumerate(picks, 1):
             updated = str(p.get("pushed_at") or "")[:7]
@@ -709,21 +855,28 @@ class Brain:
                 f"it would give me {p['gives']}."
                 + (f" Repo says: {p['desc']}" if p.get("desc") else ""))
         top = picks[0]
-        return Reply(
+        intro = (
+            "Right — those are done, so I searched again excluding "
+            "the previous shortlist and everything already "
+            "integrated or cloned. NEW options only:\n"
+            if new_only else
             "Okay, actually searching this time — for me, not a "
             "project. I checked GitHub across my own stack: my qwen "
             "brain and memory, Kokoro/Chatterbox voice, vision, "
             "Blender, desktop hands, and my drives/personality. "
-            "Ranked by stars, how recently they're maintained, and "
-            "whether the license lets us use them:\n"
-            + "\n".join(lines)
+            + already + " Ranked by stars, how recently they're "
+            "maintained, and whether the license lets us use "
+            "them:\n")
+        return Reply(
+            intro + "\n".join(lines)
             + f"\nMy pick is #1, {top['name']} — biggest upgrade to "
             f"my {top['area'].lower()} for the least risk. Say "
             "“clone the second one”, or just answer with numbers "
             "like “1, 5, 3, 2” and I'll queue them in your order — "
             "I ask before cloning anything into my repos, and "
             "cloned code never runs without you. “Open the first "
-            "one” just shows it.",
+            "one” just shows it. Already did these? Say “new "
+            "options” and I'll search past them.",
             mood="happy")
 
     def _upgrade_followup(self) -> Reply:
@@ -1836,10 +1989,16 @@ class Brain:
         persona = self.config.get("skin", "nova")
         core = PERSONAS.get(persona, PERSONAS["nova"])
         memory_text, _stats = self._memory_sections(raw)
-        return (core + self.mind.soul_prompt()
-                + self.mind.prompt_suffix(facet)
-                + memory_text
-                + self.mind.opinions.prompt(raw))
+        prompt = (core + self.mind.soul_prompt()
+                  + self.mind.prompt_suffix(facet)
+                  + memory_text
+                  + self.mind.opinions.prompt(raw))
+        if self._work_mode:
+            prompt += (" WORK MODE: Cat said stop the game, time "
+                       "to work. Be direct and task-focused — no "
+                       "playful banter, no jokes, no scene-setting. "
+                       "Answer the task, name the next step.")
+        return prompt
 
     def greeting(self) -> str:
         name = "Ziggy" if self.config.get("skin") == "ziggy" \
@@ -2341,6 +2500,9 @@ class Brain:
                 "• Send a blueprint image + “follow these blueprints exactly” — spec-locked Blender build with a real preview\n"
                 "• “show progress” / “pull up preview” — real job state and newest render file, never invented\n"
                 "• “what did you actually do” / “activity” — timestamped log of real actions with file paths\n"
+                "• “find a picture of a car” — real Chrome image search\n"
+                "• “stop the game, time to work” — work mode, direct tone\n"
+                "• “new options” after an upgrade list — fresh picks, excluding what's already integrated/cloned\n"
                 "• “prove it” / “self test” — live checks (file, Blender cube render, desktop, voice, memory) with proof files\n"
                 "• 👁 Look button: I describe your screen (local vision)\n"
                 "• “install desktop hands” — real clicks/typing in your apps (asks first, headless by default)\n"
@@ -2378,7 +2540,42 @@ class Brain:
         if desktop_reply is not None:
             return desktop_reply
 
-        if re.search(r"\b(time|date|day is it)\b", t):
+        # Work mode before the clock: "stop the game. time to
+        # work" is a mode switch — the old \btime\b match answered
+        # it with the date/time.
+        if _is_work_mode_intent(t):
+            self._work_mode = True
+            return Reply(
+                "Got it — game off, work mode. Direct from here. "
+                "What are we working on?", mood="think")
+        if t in ("play mode", "back to playing", "you can joke again",
+                 "relax mode"):
+            self._work_mode = False
+            return Reply("Work mode off. What are we doing?",
+                         mood="happy")
+
+        # "find a picture of a car" -> real Chrome image search,
+        # never a bracket-narrated fake Blender search bar.
+        picture = _picture_query(t)
+        if picture:
+            import urllib.parse as _up2
+            kind, query = picture
+            if kind == "video":
+                url = ("https://www.youtube.com/results?"
+                       "search_query=" + _up2.quote_plus(query))
+                what = f"videos of {query}"
+            else:
+                url = ("https://www.google.com/search?tbm=isch&q="
+                       + _up2.quote_plus(query))
+                what = f"pictures of {query}"
+            return Reply(
+                f"Opening Chrome with real {what} — image search "
+                "results, not a render I invented.",
+                mood="happy",
+                action={"kind": "open_chrome", "target": url,
+                        "label": what})
+
+        if _is_time_intent(t):
             now = datetime.now()
             return Reply(now.strftime("It's %A, %B %d, %Y — %I:%M %p."),
                          mood="idle")
@@ -2473,9 +2670,20 @@ class Brain:
                  "improve you", "upgrade you", "for yourself",
                  "to enhance yourself"):
             return self._upgrade_followup()
+        if _is_new_options_intent(t) and (
+                self._upgrade_picks
+                or "already" in t
+                or "option" in t):
+            # "we already did these give new options": rerun
+            # excluding the previous shortlist + installed/cloned.
+            previous = [p["name"] for p in self._upgrade_picks]
+            return self._self_upgrade_search(
+                exclude_extra=previous, new_only=True)
         if t in ("search again", "search github again",
                  "rerun that search") and self._upgrade_picks:
-            return self._self_upgrade_search()
+            previous = [p["name"] for p in self._upgrade_picks]
+            return self._self_upgrade_search(
+                exclude_extra=previous, new_only=True)
         m = re.match(r"(?:clone|install|get|try|open|tell me about|"
                      r"what about) (?:the )?(\w+)(?: one| pick)?$", t)
         if m and m.group(1) in _ORDINALS and self._upgrade_picks:
@@ -2598,8 +2806,11 @@ class Brain:
         if m and "nova 3d" not in t:
             q = m.group(1).strip()
             q = re.sub(r"^(?:for |the )", "", q)
+            q = re.sub(r"^(?:a |an )(?=(?:pictures?|images?|photos?|"
+                       r"videos?)\b)", "", q)
             if re.match(r"(pictures?|images?|photos?) (?:of )?", q):
                 q2 = re.sub(r"^(pictures?|images?|photos?) (?:of )?", "", q)
+                q2 = re.sub(r"^(?:a |an |the )", "", q2)
                 url = ("https://www.google.com/search?tbm=isch&q="
                        + _up.quote_plus(q2))
                 what = f"pictures of {q2}"

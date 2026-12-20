@@ -391,3 +391,23 @@ Proof-of-work: every real action logs to activity.jsonl
 live checks (file, Blender cube render, desktop status, voice
 synth timing, memory recall) with proof files. Honest capability
 audit: docs/proof-of-work.md.
+
+### v5.3.4: context routing — pictures, work mode, new options
+
+Four transcript failures fixed. "find a picture of a car" invented
+a bracket-narrated Blender search bar; it now routes to real
+Chrome image search (claim guard also strips image/search-bar
+stage directions). "stop the game. time to work" got a date/time
+reply because the clock route matched the word "time" anywhere;
+work mode now switches tone (direct, task-focused, in the system
+prompt) and the clock only answers actual time questions.
+"show me what you would install to make yourself better?" repeated
+the six repos already cloned/integrated in v5.0.0; the
+self-enhancement search now excludes integrated upgrades
+(agent-desktop, Qwen3-TTS, memvid, hermes patterns, Chatterbox,
+Kokoro), anything cloned in repos/ or tools/, and kept/rejected/
+rolled-back journal entries, states what's already installed, and
+searches a deeper pool (10/area) so runners-up exist. "we already
+did these give new options" fell to generic chat; it now reruns
+excluding the previous shortlist and presents NEW options only —
+or says honestly that nothing new clears the bar.

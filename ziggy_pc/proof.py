@@ -86,7 +86,8 @@ def format_activity(entries: list[dict]) -> str:
 
 _STAGE_RE = re.compile(
     r"\[[^\]]*\b(?:opens?|opening|shows?|showing|appears?|window|"
-    r"preview|render(?:s|ing)?|screen|panel|dialog)\b[^\]]*\]",
+    r"preview|render(?:s|ing)?|screen|panel|dialog|image|picture|"
+    r"photo|search bar|browser|chrome|blender)\b[^\]]*\]",
     re.I)
 
 # verb -> activity actions that legitimise claiming it
