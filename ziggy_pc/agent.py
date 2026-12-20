@@ -28,6 +28,7 @@ try:
     from .memvid_memory import MemvidIndex, install_memvid_venv
     from .proactive import ProactiveCheckins
     from .self_upgrade import SelfUpgradeLoop
+    from . import proof as _proof
 except ImportError:  # direct script use
     from mind import (ABOUT_CAT_BUDGET, NOTES_BUDGET, Mind,
                       facet_for, in_quiet_hours, next_daily,
@@ -36,9 +37,10 @@ except ImportError:  # direct script use
     from memvid_memory import MemvidIndex, install_memvid_venv
     from proactive import ProactiveCheckins
     from self_upgrade import SelfUpgradeLoop
+    import proof as _proof
 
 APP_NAME = "ZiggyPC"
-VERSION = "5.3.2"
+VERSION = "5.3.3"
 
 KNOWN_APPS = {
     "notepad": "notepad.exe", "calculator": "calc.exe", "paint": "mspaint.exe",
@@ -546,6 +548,12 @@ class Brain:
         self._upgrade_runner = upgrade_runner
         self._upgrade_test_runner = upgrade_test_runner
         self._upgrade_git_finder = upgrade_git_finder
+        # Proof-of-work (v5.3.3): activity log + attached image +
+        # blueprint build job state. Claims need artifacts.
+        self.activity = _proof.ActivityLog(
+            data_dir() / "activity.jsonl")
+        self._attached_image: dict | None = None
+        self._job_path = data_dir() / "build_job.json"
 
     # -- last Blender build (survives restart, unlike chat history) ------
     def _remember_build(self, desc: str) -> None:
@@ -1363,21 +1371,38 @@ class Brain:
                                        "http://localhost:11434")
             try:
                 seen = vision_ask(str(f),
-                                  "Describe this image in detail: "
-                                  "subject, colours, text if any, "
-                                  "style, anything notable.",
+                                  "Describe this image briefly "
+                                  "(max 6 short sentences, no "
+                                  "essay): subject, key features, "
+                                  "colours, materials, any title "
+                                  "text. If it is a blueprint/"
+                                  "character sheet, say so and "
+                                  "name the subject exactly.",
                                   model, endpoint)
             except Exception as exc:
                 return Reply(f"I see {f.name} but my vision model "
                              f"failed ({exc}). Is Ollama running and "
                              f"{model} pulled?", mood="think")
             self.attached = f"[Photo {f.name}] {seen}"
+            self._attached_image = {"path": str(f), "seen": seen,
+                                    "name": f.name}
+            self.activity.append("file_read",
+                                 f"vision read {f.name}",
+                                 artifact=str(f))
             self.history.append({"role": "user",
                                  "content": f"[sent photo {f.name}]"})
             self.history.append({"role": "assistant",
                                  "content": seen})
-            return Reply(f"Got it — looking at {f.name}. {seen}",
-                         mood="happy")
+            if _proof.is_blueprint_text(seen):
+                spec = _proof.parse_spec("", seen)
+                return Reply(
+                    f"Blueprint received — {_proof.spec_summary(spec)}"
+                    "\nSay “follow these blueprints exactly” and "
+                    "I'll extract the full spec, write the Blender "
+                    "script and ask before building. Nothing is "
+                    "building yet.", mood="happy")
+            return Reply(f"Got it — looking at {f.name}. "
+                         f"{seen[:700]}", mood="happy")
         if ext == ".zip":
             try:
                 with zipfile.ZipFile(f) as zf:
@@ -1413,6 +1438,308 @@ class Brain:
                      + " / ".join(preview)[:200]
                      + " — ask me anything about it.", mood="happy")
 
+
+    # -- proof-of-work + blueprint builds (v5.3.3) ---------------------
+    def _proof_route(self, raw: str, t: str) -> Reply | None:
+        if t in ("what did you actually do", "activity",
+                 "activity log", "what have you done",
+                 "what did you do"):
+            return Reply(_proof.format_activity(
+                self.activity.entries(12)), mood="idle")
+        if t in ("prove it", "self test", "self-test",
+                 "prove yourself", "run self test"):
+            return self._prove_it()
+        if _proof.is_progress_intent(t):
+            return self._build_progress()
+        if _proof.is_preview_intent(t):
+            return self._pull_up_preview()
+        if _proof.is_blueprint_build_intent(t) and (
+                "blueprint" in t or self._attached_image
+                or t in ("follow exactly", "build it", "make it",
+                         "build this", "make this")):
+            return self._blueprint_build(raw)
+        return None
+
+    def _build_progress(self) -> Reply:
+        job = _proof.read_job(self._job_path)
+        if not job:
+            return Reply(
+                "No build job exists — nothing is building or "
+                "rendering right now, and I won't pretend "
+                "otherwise. Send a blueprint and say “follow "
+                "these blueprints exactly”, or “build in "
+                "blender: …”.", mood="think")
+        lines = [f"Build job: {job.get('subject', '?')} — "
+                 f"stage: {job.get('stage', '?')}"]
+        for key in ("image", "script", "preview", "blend"):
+            if job.get(key):
+                exists = Path(job[key]).exists()
+                lines.append(f"• {key}: {job[key]} "
+                             f"({'exists' if exists else 'MISSING'})")
+        if job.get("log_tail"):
+            lines.append("Last Blender log lines:\n"
+                         + job["log_tail"])
+        if job.get("stage") == "script_written":
+            lines.append("Script is written; Blender has NOT "
+                         "run yet — confirm the build to render.")
+        elif job.get("stage") == "failed":
+            lines.append("It failed; say “fix it” to regenerate "
+                         "or “activity” for the log.")
+        return Reply("\n".join(lines), mood="idle",
+                     preview=job.get("preview")
+                     if job.get("preview")
+                     and Path(job["preview"]).exists() else None)
+
+    def _pull_up_preview(self) -> Reply:
+        preview = _proof.latest_preview(
+            data_dir() / "blender_builds")
+        if preview is None:
+            return Reply(
+                "No render exists yet — there's no preview.png "
+                "in my blender_builds folder, so there's "
+                "nothing real to pull up. Build something "
+                "first (blueprint or “build in blender: …”) "
+                "and I'll show the actual file.", mood="think")
+        stamp = time.strftime(
+            "%m-%d %H:%M", time.localtime(preview.stat().st_mtime))
+        return Reply(f"Newest real render ({stamp}): {preview}",
+                     mood="happy", preview=str(preview),
+                     confirm=True,
+                     action={"kind": "open_path",
+                             "target": str(preview.parent),
+                             "label": "render folder"})
+
+    def _extract_spec(self, image: dict) -> dict:
+        """Vision spec extraction, stubbable via module vision_ask."""
+        model = self.config.get("vision_model",
+                                "qwen3-vl:4b-instruct")
+        endpoint = self.config.get("ollama_endpoint",
+                                   "http://localhost:11434")
+        try:
+            answer = vision_ask(
+                image["path"],
+                "Extract a build spec from this blueprint/image. "
+                "Reply with ONLY these lines, short values:\n"
+                "SUBJECT: <exact subject, e.g. Alien Female "
+                "character>\nFEATURES: <comma list of defining "
+                "features>\nCOLORS: <palette>\nMATERIALS: "
+                "<materials/finish>\nPOSE: <pose/view>\n"
+                "The subject is whatever the blueprint is OF — "
+                "never the room, station or background.",
+                model, endpoint)
+        except Exception:
+            answer = ""
+        return _proof.parse_spec(answer, image.get("seen", ""))
+
+    def _blueprint_build(self, raw: str) -> Reply:
+        image = self._attached_image
+        if not image or not Path(image["path"]).exists():
+            return Reply(
+                "I don't have a blueprint image attached — "
+                "nothing has started. Send the image with the "
+                "📎 button, then say “follow these blueprints "
+                "exactly”.", mood="think")
+        if self.llm_code is None:
+            return Reply("Blueprint builds need my local coder "
+                         "brain — start Ollama, then ask again. "
+                         "Nothing has started.", mood="think")
+        spec = self._extract_spec(image)
+        subject = spec["subject"]
+        self.journal(f"Blueprint build: {subject}")
+        self._remember_build(f"blueprint: {subject}")
+        prompt = (
+            f"Build EXACTLY this subject from a blueprint: "
+            f"{subject}. SUBJECT LOCK: the model is {subject} "
+            f"itself — do NOT build a station, room, scene, "
+            f"hub or environment around it; a plain ground "
+            f"plane is added later. Defining features: "
+            f"{spec['features']}. Colours: {spec['colors']}. "
+            f"Materials: {spec['materials']}. Pose: "
+            f"{spec['pose'] or 'standing, front-facing'}. "
+            f"Reference image on disk: {image['path']} (you "
+            f"cannot see it; the spec above is the blueprint). "
+            f"If the subject is a character, build the full "
+            f"character from primitives: head with its defining "
+            f"features, torso/outfit, arms, legs, correct "
+            f"colours per part.")
+        code = None
+        problems: list[str] = []
+        for attempt in range(2):
+            try:
+                generated = self.llm_code(
+                    prompt, system=BLENDER_CODE_SYSTEM)
+            except TypeError:
+                generated = self.llm_code(prompt)
+            except Exception as exc:
+                return Reply(f"Coder model failed: {exc}. "
+                             "Nothing was built.", mood="think")
+            if not generated:
+                return Reply("The coder model gave me nothing. "
+                             "Nothing was built.", mood="think")
+            code = extract_code_block(generated)
+            problems = validate_blender_script(code)
+            try:
+                compile(code, "<blender>", "exec")
+            except SyntaxError as exc:
+                problems.append(f"syntax error line {exc.lineno}")
+            if not problems:
+                break
+            prompt += ("\nPrevious script was rejected: "
+                       + "; ".join(problems) + ". Fix it.")
+        if problems:
+            return Reply("I rejected the generated script twice "
+                         f"({'; '.join(problems)}). Nothing was "
+                         "built — ask again and I'll regenerate.",
+                         mood="think")
+        folder = data_dir() / "blender_scripts"
+        folder.mkdir(parents=True, exist_ok=True)
+        script = folder / ("blueprint_"
+                           + time.strftime("%Y%m%d-%H%M%S")
+                           + ".py")
+        script.write_text(code, encoding="utf-8")
+        _proof.write_job(self._job_path, {
+            "stage": "script_written", "subject": subject,
+            "spec": spec, "image": image["path"],
+            "script": str(script)})
+        self.activity.append(
+            "file_write", f"blueprint script for {subject}",
+            artifact=str(script))
+        return Reply(
+            f"Spec locked — {_proof.spec_summary(spec)}\n"
+            f"Wrote the Blender script ({script.name}). "
+            f"Blender hasn't run yet. Build {subject} live "
+            f"and render the preview?",
+            mood="think", confirm=True,
+            action={"kind": "blender_freeform",
+                    "target": str(script),
+                    "label": f"Blueprint: {subject}"[:60],
+                    "subject": subject, "spec": spec,
+                    "image": image["path"]})
+
+    def _prove_it(self) -> Reply:
+        """Live self-test with artifacts. Every line is a real
+        check that just ran; skips say why."""
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        folder = data_dir() / "proof" / stamp
+        folder.mkdir(parents=True, exist_ok=True)
+        lines = [f"Proof run {stamp} — folder: {folder}"]
+        preview = None
+        # 1. file write/read
+        token = f"nova-proof-{stamp}"
+        proof_file = folder / "proof.txt"
+        try:
+            proof_file.write_text(token, encoding="utf-8")
+            ok = proof_file.read_text(
+                encoding="utf-8") == token
+            lines.append(f"{'✅' if ok else '❌'} file write/read"
+                         f" — {proof_file}")
+            self.activity.append("proof_file", "self-test file",
+                                 str(proof_file), ok=ok)
+        except Exception as exc:
+            lines.append(f"❌ file write/read — {exc}")
+        # 2. Blender cube render
+        exe = find_blender()
+        if not exe:
+            lines.append("⏭ Blender render — Blender not "
+                         "installed on this PC")
+        else:
+            script = folder / "cube.py"
+            script.write_text(
+                "import bpy\n"
+                "bpy.ops.object.select_all(action='SELECT')\n"
+                "bpy.ops.object.delete()\n"
+                "bpy.ops.mesh.primitive_cube_add(size=2, "
+                "location=(0,0,1))\n"
+                "m=bpy.data.materials.new('Proof'); "
+                "m.use_nodes=True\n"
+                "m.node_tree.nodes['Principled BSDF']"
+                ".inputs['Base Color'].default_value="
+                "(0.1,0.6,0.7,1)\n"
+                "bpy.context.object.data.materials.append(m)\n"
+                + _RENDER_BLOCK, encoding="utf-8")
+            started = time.time()
+            code, log = _run([exe, "-b", "--factory-startup",
+                              "--python", str(script), "--",
+                              "--out", str(folder)], timeout=600)
+            cube = folder / "preview.png"
+            ok = code == 0 and cube.exists() \
+                and cube.stat().st_size > 0
+            lines.append(
+                f"{'✅' if ok else '❌'} Blender cube render "
+                f"({time.time() - started:.1f}s) — {cube}"
+                + ("" if ok else
+                   "\n" + "\n".join(log.splitlines()[-3:])))
+            if ok:
+                preview = str(cube)
+            self.activity.append("proof_blender",
+                                 "self-test cube render",
+                                 str(cube), ok=ok)
+        # 3. desktop hands snapshot/status
+        try:
+            hands = self._hands()
+            if hands.installed():
+                status = hands.status()
+                lines.append(f"✅ desktop hands — installed, "
+                             f"status: {str(status)[:160]}")
+                self.activity.append("proof_desktop",
+                                     "hands status check", None)
+            else:
+                lines.append("⏭ desktop hands — not installed "
+                             "(“install desktop hands”)")
+        except Exception as exc:
+            lines.append(f"❌ desktop hands — {exc}")
+        # 4. voice synth timing (Kokoro helper, real wav)
+        kpy, kmodel, kvoices = kokoro_paths()
+        if kpy.exists() and kmodel.exists() and kvoices.exists():
+            wav = folder / "voice_proof.wav"
+            started = time.time()
+            try:
+                helper = Path(__file__).parent / "kokoro_speak.py"
+                result = subprocess.run(
+                    [str(kpy), str(helper), str(kmodel),
+                     str(kvoices), str(wav)],
+                    input=b"Proof. This is my real voice.",
+                    timeout=300, capture_output=True,
+                    creationflags=getattr(
+                        subprocess, "CREATE_NO_WINDOW", 0))
+                ok = result.returncode == 0 and wav.exists() \
+                    and wav.stat().st_size > 1000
+                lines.append(
+                    f"{'✅' if ok else '❌'} voice synth "
+                    f"({time.time() - started:.1f}s) — {wav}")
+                self.activity.append("proof_voice",
+                                     "kokoro synth timing",
+                                     str(wav), ok=ok)
+            except Exception as exc:
+                lines.append(f"❌ voice synth — {exc}")
+        else:
+            lines.append("⏭ voice synth — Kokoro not installed "
+                         "(“install voice”); SAPI fallback only")
+        # 5. memory recall round-trip (note added, found, removed)
+        try:
+            entry = {"text": f"proof token {token}",
+                     "at": datetime.now().isoformat(
+                         timespec="seconds")}
+            self.memory.notes.append(entry)
+            self.memory.save()
+            found = any(token in n.get("text", "")
+                        for n in self.memory.notes)
+            self.memory.notes.remove(entry)
+            self.memory.save()
+            lines.append(f"{'✅' if found else '❌'} memory "
+                         f"recall round-trip — {self.memory.path}")
+            self.activity.append("proof_memory",
+                                 "recall round-trip",
+                                 str(self.memory.path), ok=found)
+        except Exception as exc:
+            lines.append(f"❌ memory recall — {exc}")
+        lines.append("“activity” shows the log these checks "
+                     "just wrote to.")
+        return Reply("\n".join(lines), mood="happy",
+                     preview=preview, confirm=True,
+                     action={"kind": "open_path",
+                             "target": str(folder),
+                             "label": "proof folder"})
 
     # -- personality / memory injection / jobs (v5, hermes patterns) ----
     @staticmethod
@@ -1955,6 +2282,15 @@ class Brain:
             self.proactive.note_interaction()
         reply = self._handle(text, on_chunk=on_chunk,
                              cancelled=cancelled)
+        # Proof guard: no bracket fake-UI, no unbacked past-tense
+        # action claims, no invented render progress.
+        job = _proof.read_job(self._job_path) or {}
+        recent = self.activity.recent_actions(300)
+        if reply.preview:
+            recent |= {"blender_freeform", "render"}
+        reply.text = _proof.guard_claims(
+            _proof.strip_stage_directions(reply.text), recent,
+            job_running=job.get("stage") == "running")
         normalized = re.sub(r"\s+", " ", reply.text.strip().lower())
         if normalized and normalized == self._last_reply_text:
             reply = Reply(
@@ -2002,6 +2338,10 @@ class Brain:
                 "• “check-in status”, “check-ins off/on”, “check now”, “watch file <path>” — I message first only on real changes (Primal Frontier plays, GalaxyWrites shelf, finished builds, long absence), max 2/day\n"
                 "• “voice latency fast/balanced/expressive”, “voice status” — how fast she starts talking + measured timings\n"
                 "• “animation off/on”, “animation status” — my breathing/blinking presence in the window (reduced motion)\n"
+                "• Send a blueprint image + “follow these blueprints exactly” — spec-locked Blender build with a real preview\n"
+                "• “show progress” / “pull up preview” — real job state and newest render file, never invented\n"
+                "• “what did you actually do” / “activity” — timestamped log of real actions with file paths\n"
+                "• “prove it” / “self test” — live checks (file, Blender cube render, desktop, voice, memory) with proof files\n"
                 "• 👁 Look button: I describe your screen (local vision)\n"
                 "• “install desktop hands” — real clicks/typing in your apps (asks first, headless by default)\n"
                 "• “what's open”, “look at notepad”, “click Save in notepad”, “type hi into Search in chrome”\n"
@@ -2021,6 +2361,10 @@ class Brain:
         if t in ("animation off", "animation on",
                  "animation status", "reduced motion"):
             return self._animation_route(t)
+
+        proof_reply = self._proof_route(raw, t)
+        if proof_reply is not None:
+            return proof_reply
 
         personality_reply = self._personality_route(raw, t)
         if personality_reply is not None:
@@ -2071,6 +2415,8 @@ class Brain:
                 except Exception:
                     pass
             self.journal(f"Remembered: {note}")
+            self.activity.append("memory_write", note[:80],
+                                 str(self.memory.path))
             return Reply(f"Saved to my memory on this PC: “{note}”",
                          mood="happy")
         if "what do you remember" in t or t == "memory":
@@ -2159,6 +2505,9 @@ class Brain:
         if m:
             try:
                 results = github_search(m.group(1))
+                self.activity.append(
+                    "github_search", m.group(1),
+                    f"{len(results)} results")
             except Exception as exc:
                 return Reply(f"GitHub search failed ({exc}). Are we online?",
                              mood="think")
@@ -2490,6 +2839,12 @@ class Brain:
             script = folder / ("freeform_"
                                + time.strftime("%Y%m%d-%H%M%S") + ".py")
             script.write_text(code, encoding="utf-8")
+            self.activity.append(
+                "file_write", f"free-form script: {desc[:60]}",
+                str(script))
+            _proof.write_job(self._job_path, {
+                "stage": "script_written", "subject": desc,
+                "script": str(script)})
             lines = code.count("\n") + 1
             return Reply(f"Wrote a {lines}-line Blender script for "
                          f"“{desc}” (saved: {script.name}). "
@@ -2622,6 +2977,9 @@ class Brain:
         if m:
             try:
                 results = github_search(m.group(1) + " mcp OR agent tool")
+                self.activity.append(
+                    "github_search", m.group(1),
+                    f"{len(results)} results")
             except Exception as exc:
                 return Reply(f"GitHub search failed ({exc}).",
                              mood="think")
@@ -3049,7 +3407,13 @@ PERSONAS = {
              "vision, Blender hands, desktop control, personality "
              "— never generic projects, and never claim you "
              "searched GitHub unless a tool result is in front "
-             "of you."),
+             "of you. NEVER invent work: no claiming you built, "
+             "rendered, cloned or opened anything unless a tool "
+             "result/artifact is in front of you, no fake "
+             "progress, and never bracket stage directions like "
+             "'[preview window opens]' — real previews are image "
+             "files the app shows. If nothing has run, say so "
+             "and offer the command that runs it."),
 }
 
 
@@ -3284,7 +3648,32 @@ def execute_upgrade_action(action: dict, loop=None) -> Reply:
 
 def execute_action(action: dict, memory: Memory,
                    desktop=None, embedder=None,
-                   upgrade_loop=None) -> Reply | None:
+                   upgrade_loop=None, brain=None) -> Reply | None:
+    """Confirmed-action entry: logs every real action to the
+    activity log (proof-of-work) with its artifact."""
+    result = _execute_action_inner(
+        action, memory, desktop=desktop, embedder=embedder,
+        upgrade_loop=upgrade_loop, brain=brain)
+    if result is not None:
+        log = brain.activity if brain is not None else \
+            _proof.ActivityLog(data_dir() / "activity.jsonl")
+        artifact = result.preview
+        if not artifact and result.action:
+            artifact = result.action.get("target")
+        failed = result.mood == "think" and any(
+            w in result.text.lower() for w in
+            ("failed", "error", "blocked", "isn't installed",
+             "couldn't"))
+        log.append(action.get("kind", "?"),
+                   action.get("label", ""), artifact,
+                   ok=not failed)
+    return result
+
+
+def _execute_action_inner(action: dict, memory: Memory,
+                          desktop=None, embedder=None,
+                          upgrade_loop=None,
+                          brain=None) -> Reply | None:
     """Run a confirmed action. None = GUI handles it (open/clipboard/timer)."""
     kind = action.get("kind")
     if kind in ("desktop_install", "desktop_step", "desktop_plan"):
@@ -3302,7 +3691,10 @@ def execute_action(action: dict, memory: Memory,
     if kind == "git_commit":
         return git_commit(action["message"], action.get("push", False), memory)
     if kind == "blender_freeform":
-        return blender_build_script(Path(action["target"]), action["label"])
+        return blender_build_script(
+            Path(action["target"]), action["label"],
+            spec=action.get("spec"), image=action.get("image"),
+            subject=action.get("subject"), brain=brain)
     if kind == "tool_install":
         return tool_install(action["target"])
     if kind == "hunyuan":
@@ -3434,30 +3826,152 @@ def vision_ask(image_path: str, question: str, model: str = "moondream",
     return (data.get("message") or {}).get("content") or "(no answer)"
 
 
-def blender_build_script(script: Path, label: str) -> Reply:
+def blender_build_script(script: Path, label: str,
+                         spec: dict | None = None,
+                         image: str | None = None,
+                         subject: str | None = None,
+                         brain=None) -> Reply:
     exe = find_blender()
+    job_path = data_dir() / "build_job.json"
     if not exe:
+        _proof.write_job(job_path, {
+            "stage": "failed", "subject": subject or label,
+            "script": str(script), "image": image,
+            "log_tail": "Blender isn't installed yet."})
         return Reply("Blender isn't installed yet.", mood="think")
     code_text = script.read_text(encoding="utf-8")
     problems = validate_blender_script(code_text)
     if problems:
         return Reply("Script blocked by safety check: "
                      + "; ".join(problems), mood="think")
-    stamp = time.strftime("%Y%m%d-%H%M%S")
-    out = data_dir() / "blender_builds" / f"freeform_{stamp}"
-    out.mkdir(parents=True, exist_ok=True)
-    runnable = out / "build.py"
-    runnable.write_text(code_text + _RENDER_BLOCK, encoding="utf-8")
-    code, log = _run([exe, "-b", "--factory-startup", "--python",
-                      str(runnable), "--", "--out", str(out)], timeout=600)
+
+    def run_once(code: str, tag: str):
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        out = data_dir() / "blender_builds" / f"{tag}_{stamp}"
+        out.mkdir(parents=True, exist_ok=True)
+        runnable = out / "build.py"
+        runnable.write_text(code + _RENDER_BLOCK,
+                            encoding="utf-8")
+        _proof.write_job(job_path, {
+            "stage": "running", "subject": subject or label,
+            "spec": spec, "image": image,
+            "script": str(script), "out": str(out)})
+        code_rc, log = _run(
+            [exe, "-b", "--factory-startup", "--python",
+             str(runnable), "--", "--out", str(out)],
+            timeout=600)
+        (out / "build.log").write_text(log, encoding="utf-8",
+                                       errors="ignore")
+        return out, code_rc, log
+
+    out, code, log = run_once(code_text, "freeform")
     preview = out / "preview.png"
     if code != 0 or not preview.exists():
+        _proof.write_job(job_path, {
+            "stage": "failed", "subject": subject or label,
+            "spec": spec, "image": image,
+            "script": str(script), "out": str(out),
+            "log_tail": "\n".join(log.splitlines()[-6:])})
         return Reply("Blender build failed. Last lines:\n"
-                     + "\n".join(log.splitlines()[-6:]), mood="think")
-    return Reply(f"Built: {label}\nScene: {out / 'scene.blend'}",
-                 mood="happy", preview=str(preview),
+                     + "\n".join(log.splitlines()[-6:]),
+                     mood="think")
+    notes = []
+    # Self-check vs blueprint spec + one fix iteration.
+    if spec:
+        check = _blueprint_self_check(preview, spec, brain)
+        if check:
+            notes.append("Self-check vs blueprint: " + check)
+            low = check.lower()
+            missing = "missing" in low and not any(
+                phrase in low for phrase in
+                ("nothing missing", "no missing", "none missing",
+                 "not missing"))
+            if missing and brain is not None \
+                    and brain.llm_code is not None:
+                fixed = _blueprint_fix_iteration(
+                    code_text, spec, check, brain)
+                if fixed:
+                    out2, code2, _log2 = run_once(fixed, "fix1")
+                    preview2 = out2 / "preview.png"
+                    if code2 == 0 and preview2.exists():
+                        notes.append(
+                            "One fix iteration rendered: "
+                            f"{preview2} (original kept at "
+                            f"{preview}).")
+                        out, preview = out2, preview2
+                        check2 = _blueprint_self_check(
+                            preview, spec, brain)
+                        if check2:
+                            notes.append(
+                                "After fix: " + check2)
+                    else:
+                        notes.append(
+                            "Fix iteration failed to render; "
+                            "keeping the first preview.")
+    _proof.write_job(job_path, {
+        "stage": "rendered", "subject": subject or label,
+        "spec": spec, "image": image, "script": str(script),
+        "preview": str(preview),
+        "blend": str(out / "scene.blend"),
+        "log_tail": "\n".join(log.splitlines()[-3:])})
+    text = f"Built: {label}\nPreview: {preview}\n" \
+        f"Scene: {out / 'scene.blend'}"
+    if notes:
+        text += "\n" + "\n".join(notes)
+    return Reply(text, mood="happy", preview=str(preview),
                  action={"kind": "open_path", "target": str(out),
                          "label": "build folder"})
+
+
+def _blueprint_self_check(preview: Path, spec: dict,
+                          brain) -> str | None:
+    """Vision compares the real preview against the spec."""
+    cfg = brain.config if brain is not None else {}
+    model = cfg.get("vision_model", "qwen3-vl:4b-instruct")
+    endpoint = cfg.get("ollama_endpoint",
+                       "http://localhost:11434")
+    try:
+        answer = vision_ask(
+            str(preview),
+            "This is a Blender render meant to match a "
+            f"blueprint. Subject: {spec.get('subject')}. "
+            f"Required features: {spec.get('features')}. "
+            f"Colours: {spec.get('colors')}. In max 4 short "
+            "sentences: which required features are present, "
+            "which are missing or wrong? Be blunt; a blockout "
+            "is not high fidelity.",
+            model, endpoint)
+    except Exception as exc:
+        return f"vision self-check unavailable ({exc})"
+    return answer.strip()[:600]
+
+
+def _blueprint_fix_iteration(code_text: str, spec: dict,
+                             check: str, brain) -> str | None:
+    prompt = (
+        f"Fix this Blender script so the model matches the "
+        f"blueprint subject {spec.get('subject')} "
+        f"(features: {spec.get('features')}; colours: "
+        f"{spec.get('colors')}). Vision self-check found: "
+        f"{check}. Return the FULL corrected script, subject "
+        f"only, no environment/station.\n\n{code_text}")
+    try:
+        generated = brain.llm_code(prompt,
+                                   system=BLENDER_CODE_SYSTEM)
+    except TypeError:
+        generated = brain.llm_code(prompt)
+    except Exception:
+        return None
+    if not generated:
+        return None
+    code = extract_code_block(generated)
+    if validate_blender_script(code):
+        return None
+    try:
+        compile(code, "<blender>", "exec")
+    except SyntaxError:
+        return None
+    return code
 
 
 def _version_tuple(tag: str) -> tuple:

@@ -1424,7 +1424,8 @@ class ZiggyWindow:
                 result = execute_action(
                     action, self.brain.memory,
                     embedder=self.brain.embedder,
-                    upgrade_loop=self.brain.upgrade_loop())
+                    upgrade_loop=self.brain.upgrade_loop(),
+                    brain=self.brain)
                 if kind in ("upgrade_clone", "upgrade_install",
                         "upgrade_skip_setup", "upgrade_keep",
                         "upgrade_rollback"):

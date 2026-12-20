@@ -372,3 +372,22 @@ Ollama stream and skips the stale bubble, TTFA is once per reply
 from Cat's send time, prewarm failure no longer disables prewarm,
 and emoji-only clauses no longer count as spoken. Prepared
 locally; publish only on Cat's word.
+
+### v5.3.3: blueprint builds + proof of work — no more invented renders
+
+Cat sent a character blueprint ("follow these blueprints
+exactly"); Nova essay-described it, then invented a "station
+blueprint", fake progress and a bracket-narrated preview window.
+Fixed: attached image + build instruction extracts a vision spec
+(subject locked — character, never station/scene), writes and
+checks the Blender script, asks, renders a real preview, then
+vision self-checks the render against the spec with one fix
+iteration. "show progress" reports real job state/files or says
+no job exists; "pull up preview" shows the newest real render or
+says none exists. Bracket stage directions are stripped and
+past-tense action claims need a matching activity-log entry.
+Proof-of-work: every real action logs to activity.jsonl
+("what did you actually do"), and "prove it" / "self test" runs
+live checks (file, Blender cube render, desktop status, voice
+synth timing, memory recall) with proof files. Honest capability
+audit: docs/proof-of-work.md.
