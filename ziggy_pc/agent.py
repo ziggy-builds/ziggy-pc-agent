@@ -20,7 +20,7 @@ from datetime import datetime
 from pathlib import Path
 
 APP_NAME = "ZiggyPC"
-VERSION = "4.2.0"
+VERSION = "4.2.1"
 
 KNOWN_APPS = {
     "notepad": "notepad.exe", "calculator": "calc.exe", "paint": "mspaint.exe",
