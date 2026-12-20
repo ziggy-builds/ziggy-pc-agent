@@ -197,3 +197,41 @@ class MindTests(unittest.TestCase):
             self.assertIn("Builder facet", m.prompt_suffix("builder"))
             self.assertIn("feeling", m.describe())
             self.assertTrue(m.idle_thought())
+
+
+class V473Tests(unittest.TestCase):
+    """Retry must survive restart; self-bust must describe Nova."""
+
+    def _brain(self, prompts):
+        def coder(prompt, system=None):
+            prompts.append(prompt)
+            return "```py\nimport bpy\nprint('ok')\n```"
+        return Brain(
+            Memory(Path(os.environ["ZIGGY_PC_HOME"]) / "m473.json"),
+            llm_code=coder)
+
+    def test_fix_it_after_restart_retries_last_build(self):
+        prompts = []
+        brain = self._brain(prompts)
+        reply = brain.handle("build a 3D bust of yourself")
+        self.assertEqual(reply.action["kind"], "blender_freeform")
+        # Nova identity reaches the coder model, not just "yourself".
+        self.assertIn("female alien", prompts[-1])
+        self.assertIn("gold crescent", prompts[-1])
+        # Simulate update + restart: new Brain, empty chat history.
+        prompts.clear()
+        restarted = self._brain(prompts)
+        self.assertEqual(restarted.history, [])
+        reply = restarted.handle("fix it try again")
+        self.assertEqual(reply.action["kind"], "blender_freeform")
+        self.assertIn("bust", prompts[-1])
+
+    def test_extract_code_block_variants(self):
+        from ziggy_pc.agent import extract_code_block
+        self.assertEqual(
+            extract_code_block("Sure!\n```py\nimport bpy\n```"),
+            "import bpy")
+        self.assertEqual(
+            extract_code_block("Here:\n```python\nimport bpy\nx = 1"),
+            "import bpy\nx = 1")
+        self.assertEqual(extract_code_block("import bpy"), "import bpy")

@@ -25,7 +25,7 @@ except ImportError:  # direct script use
     from mind import Mind, facet_for
 
 APP_NAME = "ZiggyPC"
-VERSION = "4.7.2"
+VERSION = "4.7.3"
 
 KNOWN_APPS = {
     "notepad": "notepad.exe", "calculator": "calc.exe", "paint": "mspaint.exe",
@@ -315,6 +315,25 @@ class Brain:
         self.config = config or {}
         self.mind = Mind(data_dir())
         self.history: list[dict] = []
+
+    # -- last Blender build (survives restart, unlike chat history) ------
+    def _remember_build(self, desc: str) -> None:
+        try:
+            folder = data_dir()
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / "last_build.json").write_text(
+                json.dumps({"desc": desc}), encoding="utf-8")
+        except Exception:
+            pass
+
+    def _last_build(self) -> str | None:
+        try:
+            data = json.loads((data_dir() / "last_build.json")
+                              .read_text(encoding="utf-8"))
+            desc = (data.get("desc") or "").strip()
+            return desc or None
+        except Exception:
+            return None
 
     def journal(self, event: str) -> None:
         try:
@@ -712,12 +731,28 @@ class Brain:
                 return Reply("Free-form builds need my local brain — "
                              "start Ollama, then ask again.", mood="think")
             self.journal(f"Free-form Blender request: {desc}")
+            self._remember_build(desc)
+            self.history.append({"role": "user", "content": raw})
+            self.history = self.history[-16:]
+            prompt = f"Build this scene: {desc}"
+            if re.search(r"\b(yourself|nova|of you|self[- ]portrait)\b",
+                         desc.lower()):
+                # The coder model cannot see Nova; tell it who she is,
+                # including the details she herself picked for the bust.
+                prompt += (
+                    ". The subject is Nova herself: a female alien with "
+                    "teal blue-grey skin, an elongated cranium with a "
+                    "subtle cranial ridge, large almond green eyes, "
+                    "pointed ears, dark tendril hair with one purple "
+                    "streak, violet dress with dark collar armour and a "
+                    "gold crescent pendant. Build her as a bust on a "
+                    "pedestal, with glowing circuitry lines and a tiny "
+                    "spaceship detail at the chest.")
             try:
                 generated = self.llm_code(
-                    f"Build this scene: {desc}",
-                    system=BLENDER_CODE_SYSTEM)
+                    prompt, system=BLENDER_CODE_SYSTEM)
             except TypeError:
-                generated = self.llm_code(f"Build this scene: {desc}")
+                generated = self.llm_code(prompt)
             except Exception as exc:
                 return Reply(f"Model failed to write the script: {exc}",
                              mood="think")
@@ -971,6 +1006,10 @@ class Brain:
                         msg["content"].lower()):
                     return self.handle(
                         "build in blender: " + msg["content"])
+            # History is empty after a restart; the last build is saved.
+            last = self._last_build()
+            if last:
+                return self.handle("build in blender: " + last)
         if t in ("start", "go", "do it", "start working", "begin",
                  "yes start", "just do it") or \
                 t.startswith("start working"):
@@ -980,6 +1019,9 @@ class Brain:
                         msg["content"].lower()):
                     return self.handle(
                         "build in blender: " + msg["content"])
+            last = self._last_build()
+            if last:
+                return self.handle("build in blender: " + last)
             # fall through to chat if nothing pending
 
         # free chat: local LLM if wired, else honest offline fallback
@@ -1230,12 +1272,12 @@ def validate_blender_script(code: str) -> list[str]:
 
 
 def extract_code_block(text: str) -> str:
-    match = re.search(r"```(?:python)?\s*(.*?)```", text, re.S)
+    # Fenced block, possibly with prose before it, a ```py tag, or no
+    # closing fence (truncated generation).
+    match = re.search(r"```(?:python|py)?[ \t]*\n?(.*?)(?:```|\Z)",
+                      text, re.S)
     if match:
         return match.group(1).strip()
-    # unclosed fence (truncated generation): strip the opening fence
-    text = re.sub(r"^\s*```(?:python)?\s*", "", text)
-    text = text.replace("```", "")
     return text.strip()
 
 
