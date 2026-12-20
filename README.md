@@ -359,3 +359,16 @@ barge-in (new message drops queued speech and purges playback),
 spoken replies capped (~140 tokens / ~520 chars; bubble keeps full
 text), and **"voice status"** now reports measured
 time-to-first-audio, per-engine synth time and warm engines.
+
+### v5.3.2: barge-in actually stops generation; honest TTFA
+
+Audit of v5.3.1 before Cat's verdict: barge-in dropped queued
+speech but the old LLM generation kept running in Ollama ahead of
+the new message (and a cancelled-before-first-token stream fell
+through to a fresh full generation); time-to-first-audio was
+measured per clause from queue time, hiding the LLM wait and
+letting later clauses overwrite it. Fixes: cancellation closes the
+Ollama stream and skips the stale bubble, TTFA is once per reply
+from Cat's send time, prewarm failure no longer disables prewarm,
+and emoji-only clauses no longer count as spoken. Prepared
+locally; publish only on Cat's word.

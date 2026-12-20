@@ -323,7 +323,7 @@ class BrainMemvidTests(unittest.TestCase):
         self.assertIn("50 MB free cap", reply.text)
 
     def test_version(self):
-        self.assertEqual(A.VERSION, "5.3.1")
+        self.assertEqual(A.VERSION, "5.3.2")
 
 
 class WorkerProtocolTests(unittest.TestCase):

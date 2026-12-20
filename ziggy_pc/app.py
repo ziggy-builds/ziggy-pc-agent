@@ -457,16 +457,20 @@ def prewarm_voice() -> None:
     engine = str(cfg.get("voice_engine", "auto")).lower()
 
     def work() -> None:
-        warm = []
-        if _KOKORO.warm():
-            warm.append("kokoro")
-        gpu = {"auto": "chatterbox", "chatterbox": "chatterbox",
-               "qwen": "qwen"}.get(engine)
-        if gpu and _GPU_VOICE_CLIENTS[gpu].warm():
-            warm.append(gpu)
-        if warm:
-            _record_timing(warm=warm)
-        prewarm_voice._busy = False
+        try:
+            warm = []
+            if _KOKORO.warm():
+                warm.append("kokoro")
+            gpu = {"auto": "chatterbox",
+                   "chatterbox": "chatterbox",
+                   "qwen": "qwen"}.get(engine)
+            if gpu and _GPU_VOICE_CLIENTS[gpu].warm():
+                warm.append(gpu)
+            if warm:
+                _record_timing(warm=warm)
+        finally:
+            # A failed warm must not disable prewarm forever.
+            prewarm_voice._busy = False
 
     threading.Thread(target=work, daemon=True).start()
 
@@ -705,13 +709,14 @@ def _speak_chain(text: str, engine: str = "auto", mood: str = "idle",
 # the playing chunk is purged, instead of Nova finishing a backlog
 # of old sentences while Cat waits (the old _SPEECH_LOCK queue).
 _SPEECH_GEN = {"n": 0}
+_TTFA_RECORDED = {"gen": -1}  # first audio only, once per reply
 _SPEECH_QUEUE = None
 _SAPI_PROC = {"proc": None}
 
 
 def _speech_worker() -> None:
     while True:
-        gen, text, female, mood, queued_at = _SPEECH_QUEUE.get()
+        gen, text, female, mood, sent_at = _SPEECH_QUEUE.get()
         if gen != _SPEECH_GEN["n"]:
             continue  # stale: Cat already moved on
         cfg = load_config()
@@ -720,9 +725,14 @@ def _speech_worker() -> None:
 
         heard = {"done": False}
 
-        def first_audio(eng, _gen=gen, _at=queued_at, _mode=mode):
-            if _gen == _SPEECH_GEN["n"] and not heard["done"]:
+        def first_audio(eng, _gen=gen, _at=sent_at, _mode=mode):
+            # Once per reply, from when Cat sent the message --
+            # not per clause from when it queued, which hid the
+            # LLM wait and let later clauses overwrite the number.
+            if (_gen == _SPEECH_GEN["n"] and not heard["done"]
+                    and _TTFA_RECORDED["gen"] != _gen):
                 heard["done"] = True
+                _TTFA_RECORDED["gen"] = _gen
                 _record_timing(
                     ttfa_ms=int((time.time() - _at) * 1000),
                     engine=eng, mode=_mode)
@@ -771,7 +781,8 @@ def begin_speech() -> int:
 
 
 def speak(text: str, female: bool = False, mood: str = "idle",
-          gen: int | None = None) -> None:
+          gen: int | None = None,
+          sent_at: float | None = None) -> None:
     """Queue speech (a clause or a whole reply). Without gen, this
     is a new reply and interrupts previous speech; streamed
     clauses pass their reply's gen so they queue in order."""
@@ -789,7 +800,9 @@ def speak(text: str, female: bool = False, mood: str = "idle",
     if gen is None:
         gen = begin_speech()
     _ensure_speech_worker()
-    _SPEECH_QUEUE.put((gen, text, female, mood, time.time()))
+    _SPEECH_QUEUE.put((gen, text, female, mood,
+                       sent_at if sent_at is not None
+                       else time.time()))
 
 
 def _speak_piper(text: str, female: bool = False) -> bool:
@@ -1306,6 +1319,9 @@ class ZiggyWindow:
         # the voice while the brain thinks, stream clauses to
         # speech as the LLM produces them.
         gen = begin_speech()
+        sent_at = time.time()
+        self._send_seq = getattr(self, "_send_seq", 0) + 1
+        seq = self._send_seq
         voice_on = bool(self.cfg.get("voice"))
         self.brain.spoken_mode = voice_on
         if voice_on:
@@ -1313,14 +1329,18 @@ class ZiggyWindow:
         streamed = {"any": False}
 
         def sink(clause: str) -> None:
-            if voice_on and clause.strip():
+            if voice_on and _speech_clean(clause):
                 streamed["any"] = True
                 speak(clause, female=(self.name == "Nova"),
-                      mood="talk", gen=gen)
+                      mood="talk", gen=gen, sent_at=sent_at)
 
         def work() -> None:
             reply = self.brain.handle(
-                text, on_chunk=sink if voice_on else None)
+                text, on_chunk=sink if voice_on else None,
+                cancelled=lambda: seq != getattr(
+                    self, "_send_seq", seq))
+            if seq != getattr(self, "_send_seq", seq):
+                return  # Cat already sent the next message
             self.root.after(
                 0, lambda: self._deliver(
                     reply, streamed=streamed["any"], gen=gen))

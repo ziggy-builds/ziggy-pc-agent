@@ -142,6 +142,40 @@ class BrainStreamingTests(unittest.TestCase):
         self.assertIn("Hey Cat", clauses[0])
         self.assertEqual(seen["stream_cap"], 140)   # spoken cap
 
+    def test_barge_in_stops_generation_and_closes_stream(self):
+        # v5.3.2: a new message must stop the old LLM generation,
+        # not let it finish in Ollama ahead of the new reply.
+        state = {"cancel": False, "closed": False, "yielded": 0}
+
+        def llm(prompt, system=None, history=None, num_predict=None):
+            return "whole reply"
+
+        def stream(prompt, system=None, history=None,
+                   num_predict=None):
+            try:
+                for tok in ("First clause here, and more ",
+                            "second part keeps going on. ",
+                            "third part should never arrive."):
+                    state["yielded"] += 1
+                    yield tok
+            finally:
+                state["closed"] = True
+
+        llm.stream = stream
+        self.brain.llm = llm
+        clauses = []
+
+        def sink(clause):
+            clauses.append(clause)
+            state["cancel"] = True   # Cat sends the next message
+
+        self.brain.handle("tell me everything",
+                          on_chunk=sink,
+                          cancelled=lambda: state["cancel"])
+        self.assertTrue(state["closed"])
+        self.assertLess(state["yielded"], 3)
+        self.assertNotIn("third part", " ".join(clauses))
+
     def test_no_sink_uses_plain_call(self):
         self.brain.llm = lambda prompt, system=None, history=None, \
             num_predict=None: "plain answer"
@@ -247,7 +281,7 @@ class LatencyCommandTests(unittest.TestCase):
         self.assertIn("Warm engines: kokoro, chatterbox", status)
 
     def test_version(self):
-        self.assertEqual(A.VERSION, "5.3.1")
+        self.assertEqual(A.VERSION, "5.3.2")
 
 
 if __name__ == "__main__":

@@ -38,7 +38,7 @@ except ImportError:  # direct script use
     from self_upgrade import SelfUpgradeLoop
 
 APP_NAME = "ZiggyPC"
-VERSION = "5.3.1"
+VERSION = "5.3.2"
 
 KNOWN_APPS = {
     "notepad": "notepad.exe", "calculator": "calc.exe", "paint": "mspaint.exe",
@@ -1938,7 +1938,8 @@ class Brain:
                 "reminder", f"once at {nxt.strftime('%a %H:%M')}")
         return None
 
-    def handle(self, text: str, on_chunk=None) -> Reply:
+    def handle(self, text: str, on_chunk=None,
+               cancelled=None) -> Reply:
         """on_chunk(clause) gets speakable clauses of a free-chat
         reply as the LLM streams them, so speech starts before
         the full text exists."""
@@ -1952,7 +1953,8 @@ class Brain:
         if text.strip():
             self.mind.touch(text.strip())
             self.proactive.note_interaction()
-        reply = self._handle(text, on_chunk=on_chunk)
+        reply = self._handle(text, on_chunk=on_chunk,
+                             cancelled=cancelled)
         normalized = re.sub(r"\s+", " ", reply.text.strip().lower())
         if normalized and normalized == self._last_reply_text:
             reply = Reply(
@@ -1968,7 +1970,8 @@ class Brain:
             self.mind.sessions.append("assistant", reply.text)
         return reply
 
-    def _handle(self, text: str, on_chunk=None) -> Reply:
+    def _handle(self, text: str, on_chunk=None,
+                cancelled=None) -> Reply:
         raw = text.strip()
         t = raw.lower().strip(" .!?")
         if not t:
@@ -2906,18 +2909,39 @@ class Brain:
                     from voice_text import ClauseStreamer
                 streamer = ClauseStreamer()
                 pieces = []
+                gen = stream_fn(
+                    raw, system=system,
+                    history=list(self.history),
+                    num_predict=cap)
+                was_cancelled = False
                 try:
-                    for token in stream_fn(
-                            raw, system=system,
-                            history=list(self.history),
-                            num_predict=cap):
+                    it = iter(gen)
+                    while True:
+                        if cancelled is not None and cancelled():
+                            # Barge-in: stop the old generation
+                            # instead of letting it finish in
+                            # Ollama ahead of Cat's new message.
+                            was_cancelled = True
+                            close = getattr(gen, "close", None)
+                            if close is not None:
+                                close()
+                            break
+                        try:
+                            token = next(it)
+                        except StopIteration:
+                            for clause in streamer.flush():
+                                on_chunk(clause)
+                            break
                         pieces.append(token)
                         for clause in streamer.feed(token):
                             on_chunk(clause)
-                    for clause in streamer.flush():
-                        on_chunk(clause)
                     answer = "".join(pieces).strip() or None
                     streamed = answer is not None
+                    if was_cancelled and answer is None:
+                        # Never fall through to a fresh full
+                        # generation for a reply Cat replaced.
+                        answer = ""
+                        streamed = True
                 except Exception:
                     answer = "".join(pieces).strip() or None
                     streamed = answer is not None
