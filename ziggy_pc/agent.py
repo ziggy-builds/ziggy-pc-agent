@@ -1655,7 +1655,7 @@ def hunyuan_rebuild() -> Reply:
                 "resolve/main/hunyuan_3d_v2.1.safetensors", weights)
         # input image ships with the agent assets
         src = (Path(__file__).resolve().parent.parent / "assets"
-               / "nova_fullbody_ref.png")
+               / "nova_hunyuan_input.png")
         dst = comfy / "input" / "nova_fullbody_ref.png"
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(src, dst)
@@ -1691,10 +1691,10 @@ def hunyuan_rebuild() -> Reply:
                       "inputs": {"ckpt_name":
                                  "hunyuan_3d_v2.1.safetensors"}},
                 "2": {"class_type": "LoadImage",
-                      "inputs": {"image": "nova_fullbody_ref.png"}},
+                      "inputs": {"image": "nova_hunyuan_input.png"}},
                 "3": {"class_type": "CLIPVisionEncode",
                       "inputs": {"clip_vision": ["1", 1],
-                                 "image": ["2", 0], "crop": "none"}},
+                                 "image": ["2", 0], "crop": "center"}},
                 "4": {"class_type": "Hunyuan3Dv2Conditioning",
                       "inputs": {"clip_vision_output": ["3", 0]}},
                 "5": {"class_type": "EmptyLatentHunyuan3Dv2",
@@ -1706,7 +1706,7 @@ def hunyuan_rebuild() -> Reply:
                                  "positive": ["4", 0],
                                  "negative": ["4", 1],
                                  "latent_image": ["5", 0],
-                                 "seed": 1234, "steps": 30, "cfg": 5.0,
+                                 "seed": 42, "steps": 30, "cfg": 5.0,
                                  "sampler_name": "euler",
                                  "scheduler": "normal", "denoise": 1.0}},
                 "7": {"class_type": "VAEDecodeHunyuan3D",
@@ -1716,7 +1716,7 @@ def hunyuan_rebuild() -> Reply:
                 "8": {"class_type": "VoxelToMesh",
                       "inputs": {"voxel": ["7", 0],
                                  "algorithm": "surface net",
-                                 "threshold": 0.6}},
+                                 "threshold": 0.5}},
                 "9": {"class_type": "SaveGLB",
                       "inputs": {"mesh": ["8", 0],
                                  "filename_prefix": "nova_hunyuan"}},
@@ -1754,6 +1754,21 @@ def hunyuan_rebuild() -> Reply:
                          f"{out_dir}.", mood="think")
         final = data_dir() / "nova_hunyuan_shape.glb"
         shutil.copyfile(glbs[-1], final)
+        try:
+            check = subprocess.run(
+                [str(venv_py), "-c",
+                 "import trimesh,sys; m=trimesh.load(sys.argv[1]);"
+                 "print(' '.join(f'{x:.3f}' for x in m.extents))",
+                 str(final)], capture_output=True, text=True,
+                timeout=300)
+            extents = [float(x) for x in check.stdout.split()]
+            if extents and min(extents) < 0.05:
+                return Reply(
+                    f"Hunyuan shape came out flat (extents "
+                    f"{extents}) — not a person. Tell Ziggy; "
+                    "the GLB is saved for inspection.", mood="think")
+        except Exception:
+            pass
         return Reply(
             f"Hunyuan3D-2.1 shape done on your {name} "
             f"({vram:.0f} GB): {final} "
