@@ -25,7 +25,7 @@ except ImportError:  # direct script use
     from mind import Mind, facet_for
 
 APP_NAME = "ZiggyPC"
-VERSION = "4.3.0"
+VERSION = "4.4.0"
 
 KNOWN_APPS = {
     "notepad": "notepad.exe", "calculator": "calc.exe", "paint": "mspaint.exe",
@@ -874,6 +874,14 @@ class Brain:
                          "backup.", mood="think", confirm=True,
                          action={"kind": "upgrade_brain",
                                  "label": "Qwen brain upgrade"})
+        if t in ("install voice", "get a voice", "voice install",
+                 "new voice", "piper voice", "give yourself a voice"):
+            return Reply("Download my Piper neural voice (Amy, ~85 MB "
+                         "total: engine + voice model) and switch to it? "
+                         "Runs fully on your PC, no cloud.",
+                         mood="happy", confirm=True,
+                         action={"kind": "install_voice",
+                                 "label": "Install Piper voice"})
         if t in ("gpu info", "my gpu", "gpu status"):
             return Reply(gpu_info(), mood="idle")
         if t in ("disk space", "storage"):
@@ -1068,6 +1076,8 @@ def execute_action(action: dict, memory: Memory) -> Reply | None:
         return hunyuan_rebuild()
     if kind == "upgrade_brain":
         return upgrade_brain()
+    if kind == "install_voice":
+        return install_voice()
     if kind == "github_login":
         return github_device_login()
     if kind == "create_repo":
@@ -1809,3 +1819,46 @@ def hunyuan_rebuild() -> Reply:
     except Exception as exc:
         return Reply(f"Hunyuan3D setup/run failed ({exc}). "
                      "Tell Ziggy exactly this message.", mood="think")
+
+
+# ---------------------------------------------------------------------------
+# Piper neural voice (local TTS)
+# ---------------------------------------------------------------------------
+
+PIPER_DIR_NAME = "piper"
+PIPER_VOICE = "en_US-amy-medium"
+
+
+def piper_paths() -> tuple[Path, Path]:
+    root = data_dir() / "tools" / PIPER_DIR_NAME
+    return root / "piper" / "piper.exe", root / f"{PIPER_VOICE}.onnx"
+
+
+def install_voice() -> Reply:
+    exe, model = piper_paths()
+    root = exe.parent.parent
+    root.mkdir(parents=True, exist_ok=True)
+    try:
+        if not exe.exists():
+            zip_path = root / "piper_windows_amd64.zip"
+            urllib.request.urlretrieve(
+                "https://github.com/rhasspy/piper/releases/download/"
+                "2023.11.14-2/piper_windows_amd64.zip", zip_path)
+            with zipfile.ZipFile(zip_path) as zf:
+                zf.extractall(root)
+        base = ("https://huggingface.co/rhasspy/piper-voices/resolve/"
+                f"main/en/en_US/amy/medium/{PIPER_VOICE}")
+        if not model.exists():
+            urllib.request.urlretrieve(base + ".onnx", model)
+        if not Path(str(model) + ".json").exists():
+            urllib.request.urlretrieve(base + ".onnx.json",
+                                       str(model) + ".json")
+    except Exception as exc:
+        return Reply(f"Voice download failed ({exc}). Tell Ziggy.",
+                     mood="think")
+    if exe.exists() and model.exists():
+        return Reply("Voice installed — I'm Amy now, a local neural "
+                     "voice. Turn Voice on and I'll speak properly. "
+                     "No cloud, all on your PC.", mood="happy")
+    return Reply("Voice files didn't land where expected — tell Ziggy.",
+                 mood="think")

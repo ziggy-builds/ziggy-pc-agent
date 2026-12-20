@@ -47,8 +47,33 @@ def save_config(cfg: dict) -> None:
 
 
 def speak(text: str, female: bool = False) -> None:
-    """Windows built-in voice (SAPI) via PowerShell; silent elsewhere."""
+    """Piper neural voice if installed, else Windows SAPI."""
     if sys.platform != "win32":
+        return
+    try:
+        from .agent import piper_paths
+    except ImportError:
+        from agent import piper_paths
+    exe, model = piper_paths()
+    if exe.exists() and model.exists():
+        def _piper() -> None:
+            try:
+                import tempfile
+                import winsound
+                clean = text[:400]
+                with tempfile.NamedTemporaryFile(
+                        suffix=".wav", delete=False) as fh:
+                    wav = fh.name
+                subprocess.run(
+                    [str(exe), "--model", str(model),
+                     "--output_file", wav],
+                    input=clean.encode("utf-8"), timeout=60,
+                    creationflags=getattr(subprocess,
+                                          "CREATE_NO_WINDOW", 0))
+                winsound.PlaySound(wav, winsound.SND_FILENAME)
+            except Exception:
+                pass
+        threading.Thread(target=_piper, daemon=True).start()
         return
     clean = text.replace("'", "''")[:400]
     pick = ("$v = $s.GetInstalledVoices() | Where-Object { "
@@ -511,7 +536,7 @@ class ZiggyWindow:
             return
         if kind in ("blender_build", "git_clone", "git_commit",
                     "blender_freeform", "self_update", "tool_install",
-                    "render_anim", "create_repo", "github_login", "upgrade_brain", "hunyuan"):
+                    "render_anim", "create_repo", "github_login", "upgrade_brain", "hunyuan", "install_voice"):
             self._say(self.name, "Working on it…", mood="think")
             self.mood, self.mood_until = "think", time.time() + 900
 
