@@ -474,6 +474,30 @@ def _gpu_voice_to_warm(cfg: dict) -> str | None:
             "qwen": "qwen"}.get(engine)
 
 
+def _evict_gpu_voices_for_gemma(cfg: dict | None = None) -> list[str]:
+    """Stop resident GPU voice engines while Gemma is the brain.
+
+    The v5.4.1 guard stopped *starting* Chatterbox/Qwen TTS under
+    Gemma, but an engine already resident from the Qwen-brain
+    session (voice on at startup prewarms it) kept holding its
+    3-5.6 GB: speech routed Kokoro-fast and never touched it, so
+    Gemma's first load landed beside it on the 8 GB card and
+    spilled/OOMed. Ollama can evict its own models; it cannot
+    evict these separate processes. stop() is not a failure —
+    the engine reloads on its next warm/synth after 'brain qwen'.
+    Synchronous on purpose: callers run it before the LLM load."""
+    if cfg is None:
+        cfg = load_config()
+    if str(cfg.get("brain_choice", "qwen")).lower() != "gemma":
+        return []
+    evicted = []
+    for name, client in _GPU_VOICE_CLIENTS.items():
+        if getattr(client, "running", False):
+            client.stop()
+            evicted.append(name)
+    return evicted
+
+
 def prewarm_voice() -> None:
     """Warm Kokoro + the selected expressive engine in the
     background. Called at startup (voice on), on Voice toggle,
@@ -481,16 +505,22 @@ def prewarm_voice() -> None:
     thinking instead of landing after the text appears."""
     if sys.platform != "win32":
         return
+    # Evict before the busy check: a warm already in flight under
+    # the old brain must not leave a GPU engine resident either.
+    _evict_gpu_voices_for_gemma()
     if getattr(prewarm_voice, "_busy", False):
         return
     prewarm_voice._busy = True
-    cfg = load_config()
 
     def work() -> None:
         try:
             warm = []
             if _KOKORO.warm():
                 warm.append("kokoro")
+            # Re-read config: 'brain gemma' may have landed while
+            # Kokoro warmed; the cfg from call time is stale.
+            cfg = load_config()
+            _evict_gpu_voices_for_gemma(cfg)
             gpu = _gpu_voice_to_warm(cfg)
             if gpu and _GPU_VOICE_CLIENTS[gpu].warm():
                 warm.append(gpu)
@@ -1403,6 +1433,10 @@ class ZiggyWindow:
         seq = self._send_seq
         voice_on = bool(self.cfg.get("voice"))
         self.brain.spoken_mode = voice_on
+        # Before the brain thread loads Gemma: free any GPU voice
+        # engine resident from the Qwen session, even if voice was
+        # toggled off since (prewarm alone would miss that case).
+        _evict_gpu_voices_for_gemma()
         if voice_on:
             prewarm_voice()
         streamed = {"any": False}

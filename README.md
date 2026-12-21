@@ -534,3 +534,18 @@ While Gemma is the brain, speech now routes fast
 entirely. Per-brain first-audio timing also now records the
 brain that actually answered, so a Gemma pick that fell back
 to Qwen no longer logs Qwen's timing as Gemma's.
+
+### v5.4.2: resident GPU voice evicted for Gemma
+
+Second audit before Cat's first Gemma install: the v5.4.1 guard
+stopped *starting* Chatterbox/Qwen TTS under Gemma and routed
+speech Kokoro-fast, but an engine already resident from the
+Qwen-brain session (voice on at startup prewarms it) was never
+stopped — it kept holding 3-5.6 GB that speech no longer used,
+so Gemma's first load landed beside it on the 8 GB card.
+Ollama can evict its own models; it cannot evict these separate
+processes. Sending a message (and prewarm, even mid-warm) now
+stops resident GPU voice engines synchronously before Gemma
+loads, without marking them dead, so they reload on the next
+warm after `brain qwen`. Prewarm also re-reads config after
+Kokoro warms, in case `brain gemma` landed mid-warm.

@@ -232,8 +232,72 @@ class GemmaBrainTests(unittest.TestCase):
             reply = brain.handle("brain gemma")
         self.assertIn("Kokoro-fast", reply.text)
 
+    def test_resident_gpu_voice_evicted_for_gemma(self):
+        # v5.4.2: guard stopped *starting* GPU voice under Gemma
+        # but a Chatterbox/Qwen-TTS resident from the Qwen session
+        # kept its VRAM, so Gemma's first load landed beside it.
+        import ziggy_pc.app as app
+
+        class Fake:
+            def __init__(self, running=True):
+                self.running = running
+                self.stopped = False
+                self.dead = False
+
+            def stop(self):
+                self.stopped = True
+                self.running = False
+
+        chatter, qwen = Fake(), Fake()
+        with mock.patch.object(
+                app, "_GPU_VOICE_CLIENTS",
+                {"chatterbox": chatter, "qwen": qwen}):
+            # Qwen brain: resident engines stay.
+            self.assertEqual(app._evict_gpu_voices_for_gemma(
+                {"brain_choice": "qwen"}), [])
+            self.assertFalse(chatter.stopped)
+            # Gemma brain: both evicted, but not marked dead —
+            # they must reload after 'brain qwen'.
+            self.assertEqual(
+                sorted(app._evict_gpu_voices_for_gemma(
+                    {"brain_choice": "gemma"})),
+                ["chatterbox", "qwen"])
+            self.assertTrue(chatter.stopped and qwen.stopped)
+            self.assertFalse(chatter.dead or qwen.dead)
+            # Already-stopped engines are left alone.
+            self.assertEqual(app._evict_gpu_voices_for_gemma(
+                {"brain_choice": "gemma"}), [])
+
+    def test_prewarm_evicts_even_when_busy(self):
+        # A warm in flight under the old brain must not block
+        # eviction after 'brain gemma'.
+        import ziggy_pc.app as app
+
+        class Fake:
+            running = True
+            stopped = False
+
+            def stop(self):
+                self.stopped = True
+                self.running = False
+
+        chatter = Fake()
+        app.prewarm_voice._busy = True
+        try:
+            with mock.patch.object(app.sys, "platform", "win32"), \
+                    mock.patch.object(
+                        app, "_GPU_VOICE_CLIENTS",
+                        {"chatterbox": chatter}), \
+                    mock.patch.object(
+                        app, "load_config",
+                        return_value={"brain_choice": "gemma"}):
+                app.prewarm_voice()
+        finally:
+            app.prewarm_voice._busy = False
+        self.assertTrue(chatter.stopped)
+
     def test_version(self):
-        self.assertEqual(A.VERSION, "5.4.1")
+        self.assertEqual(A.VERSION, "5.4.2")
 
 
 if __name__ == "__main__":

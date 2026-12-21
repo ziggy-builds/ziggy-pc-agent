@@ -42,7 +42,7 @@ except ImportError:  # direct script use
     from status import STATUS
 
 APP_NAME = "ZiggyPC"
-VERSION = "5.4.1"
+VERSION = "5.4.2"
 
 # Switchable chat brains (v5.4.0). Qwen stays the safe default /
 # fallback; Gemma 4 12B QAT is the smarter-but-tight option on an
